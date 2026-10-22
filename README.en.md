@@ -221,3 +221,30 @@ The root cutoff helper stores its results in /var/lib/traffic-monitor-cut/applie
 Deployments install versioned releases under /opt/traffic-monitor-releases and atomically update /opt/traffic-monitor. Code, configuration, and units are backed up under /var/backups/traffic-monitor. Failed readiness checks automatically roll back.
 
 Run python3 -m unittest discover -s tests -v and bash -n install-host.sh deploy-remote.sh. Run tests/native_nft.py only using sudo unshare --net; it refuses to operate in the host network namespace. tests/benchmark_ledger.py uses synthetic SQLite data. CI covers Python 3.9 and 3.12.
+# Optional SSH and STUN/TURN security events
+
+The security reader/Hub accepts XrayHoneypot 0.8's default-off host modules:
+SSH success outside the key/user/source baseline, known-key source changes,
+reader/state faults, new TURN allocation sources, sustained Binding volume and
+server rejections. It does not enable network services or change firewall rules.
+
+Upgrade the backward-compatible Hub first, the selected agent second, then the
+explicitly configured sensor. Bounded typed metadata uses the existing durable
+SQLite outbox, event-ID deduplication, acknowledgement and notification retries.
+Legacy sensor events retain their behavior. High events still notify immediately;
+medium host reviews can be explicitly selected in the Hub environment:
+
+```text
+SECURITY_NOTIFY_MEDIUM_KINDS=ssh_success_new_source,turn_allocation_new_source
+```
+
+The default is empty. Only recognized host kinds can be selected; existing
+medium TLS/SNI policy is unchanged, and historical backfill never immediately
+notifies. Source identity, credential theft and reflection victims are not
+asserted merely from a response. Existing-but-unverified allocation sources
+remain observations, not authorization. Host notifications/diagnostics are
+localized separately from REALITY probe evidence.
+
+Run `python3 -m unittest discover -s tests` before deployment. Fixtures use
+documentation addresses and temporary files/databases; they send no production
+Telegram message and perform no real SSH login or TURN allocation.

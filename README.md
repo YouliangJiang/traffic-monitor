@@ -248,3 +248,26 @@ python3 tests/benchmark_ledger.py .
 ```
 
 Linux 上的 nftables 实测必须在独立网络命名空间运行：`sudo unshare --net python3 tests/native_nft.py .`。脚本会拒绝在主机网络命名空间中运行。GitHub Actions 检查 Python 3.9 和 3.12。
+# 可选 SSH / STUN-TURN 安全事件
+
+接收 XrayHoneypot 0.8 的可选主机模块事件，包括未识别凭据的 SSH 成功登录、
+已知密钥的新来源、观察/持久化故障、TURN 新来源分配、持续 Binding 流量及拒绝异常。
+该能力不会启用节点上的服务，也不会修改防火墙或业务配置；传感器模块须逐机显式开启。
+
+升级顺序为 Hub → 目标 agent → 目标传感器。事件类型、元数据和状态均有字段/类型/体积
+白名单；旧传感器和旧 TLS/REALITY 事件继续兼容。状态、SQLite outbox、Hub 确认与持久
+通知重试沿用现有链路；确定性 event_id 使传感器重启/重读不会重复入库。
+
+高危仍即时通知，中危默认仅进入汇总。可在 **Hub** 环境文件按需配置：
+
+```text
+SECURITY_NOTIFY_MEDIUM_KINDS=ssh_success_new_source,turn_allocation_new_source
+```
+
+只可选择已识别的主机事件类型；普通 TLS/SNI 中危不受此项影响，历史回填永不即时通知。
+两端策略均保持事件证据边界：成功响应不等于已证明越权，源 IP 不等于已验证操作者，
+未解决 401/438 不等于密码错误；已观察但未确认的 TURN 来源不自动变成授权身份。
+新文案在即时通知、详情、汇总与诊断中区分主机事件，不把 SSH 登录描述成 REALITY 探针。
+
+部署前运行 `python3 -m unittest discover -s tests`。测试只使用文档地址、临时日志和数据库，
+不发送生产 Telegram 消息，不产生真实 SSH 登录或 TURN 分配。
