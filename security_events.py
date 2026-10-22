@@ -31,6 +31,33 @@ KINDS = {
     "reality_sni_unauthenticated",
     "client_connection_interference",
 }
+HOST_KINDS = {
+    "ssh_success_unrecognized": "ssh_auth",
+    "ssh_success_new_source": "ssh_auth",
+    "ssh_auth_monitor_unavailable": "ssh_auth",
+    "host_monitor_state_unavailable": "host_monitoring",
+    "turn_allocation_new_source": "stun_turn",
+    "stun_binding_surge": "stun_turn",
+    "stun_reflection_suspected": "stun_turn",
+    "turn_rejection_spike": "stun_turn",
+}
+KINDS.update(HOST_KINDS)
+HOST_COUNTERS = {
+    "binding_requests", "binding_responses", "reply_wire_bytes", "source_groups",
+    "rejections", "quota_or_capacity_errors", "unresolved_challenges",
+}
+HOST_STATUS_COUNTERS = {
+    "events", "suppressed_events", "write_failures", "state_evictions",
+    "records", "accepted", "rejected_records", "trusted_accepted", "new_source_accepted",
+    "unknown_credential", "read_failures", "cursor_gaps", "packets", "udp_packets",
+    "binding_requests", "binding_responses", "binding_reply_bytes", "allocation_successes",
+    "expected_allocations", "observed_unverified_allocations", "unrecognized_allocations",
+    "challenges_401", "challenges_438", "successful_challenge_followups", "unresolved_challenges",
+    "error_responses", "channel_data_packets", "opaque_packets", "malformed_messages",
+    "truncated_or_fragmented", "source_capacity_drops", "tcp_reassembly_drops",
+    "duplicate_control_responses", "tcp_streams",
+}
+HOST_STATUS_BOOLEANS = {"enabled", "available", "state_available", "cursor_present"}
 SG = timezone(timedelta(hours=8), "Asia/Singapore")
 EVIDENCE_FLAGS = (
     "response_differential_observed", "response_evidence_incomplete",
@@ -72,6 +99,73 @@ def timestamp(text):
     return parsed.timestamp()
 
 
+def host_evidence(value, kind):
+    expected_module = HOST_KINDS.get(kind)
+    strings = {"module": 32, "user": 128, "auth_method": 64, "key_fingerprint": 96,
+               "reason": 160, "transport": 8}
+    booleans = {"key_known", "source_known", "sources_truncated", "capture_incomplete"}
+    if (not isinstance(value, dict) or value.get("module") != expected_module
+            or not set(value).issubset({*strings, *booleans, "counters", "sustained_windows"})):
+        raise ValueError("invalid host security evidence")
+    result = {}
+    for key, item in value.items():
+        if key in strings:
+            if (not isinstance(item, str) or len(item) > strings[key]
+                    or any(ord(char) < 32 or ord(char) == 127 for char in item)):
+                raise ValueError("invalid host evidence label")
+        elif key in booleans:
+            if type(item) is not bool:
+                raise ValueError("invalid host evidence flag")
+        elif key == "sustained_windows":
+            if type(item) is not int or not 0 <= item <= 10**9:
+                raise ValueError("invalid sustained window count")
+        elif key == "counters":
+            if (not isinstance(item, dict) or not set(item).issubset(HOST_COUNTERS)
+                    or any(type(count) is not int or not 0 <= count <= MAX_BYTES for count in item.values())):
+                raise ValueError("invalid host evidence counters")
+        result[key] = item
+    if result.get("key_fingerprint") and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", result["key_fingerprint"]):
+        raise ValueError("invalid SSH key fingerprint")
+    if kind in {"ssh_success_unrecognized", "ssh_success_new_source"} and not all(result.get(key) for key in ["user", "auth_method"]):
+        raise ValueError("missing SSH authentication metadata")
+    return result
+
+
+def host_status(value):
+    if not isinstance(value, dict) or len(value) > 12:
+        raise ValueError("invalid host module status")
+    result = {}
+    for key, item in value.items():
+        if key in {"ssh_auth", "stun_turn"}:
+            if not isinstance(item, dict) or len(item) > 40:
+                raise ValueError("invalid host component status")
+            result[key] = host_status_component(item)
+        else:
+            result.update(host_status_component({key: item}))
+    return result
+
+
+def host_status_component(value):
+    result = {}
+    for key, item in value.items():
+        if key in HOST_STATUS_BOOLEANS and type(item) is bool:
+            result[key] = item
+        elif key in HOST_STATUS_COUNTERS and type(item) is int and 0 <= item <= MAX_BYTES:
+            result[key] = item
+        else:
+            raise ValueError("invalid host component counter or flag")
+    return result
+
+
+def immediate_security_notification(event):
+    if event.get("backfill"):
+        return False
+    if event["severity"] == "high":
+        return True
+    selected = {kind.strip() for kind in util.env_opt("SECURITY_NOTIFY_MEDIUM_KINDS", "").split(",")}
+    return event["severity"] == "medium" and event["event"] in selected.intersection(HOST_KINDS)
+
+
 def normalize(value):
     if (
         not isinstance(value, dict)
@@ -107,6 +201,10 @@ def normalize(value):
         if key in value
     }
     result.update({key: value[key] for key in EVIDENCE_FLAGS + EVIDENCE_METRICS + BYTE_METRICS if key in value})
+    if value["event"] in HOST_KINDS:
+        result["host_evidence"] = host_evidence(value.get("host_evidence"), value["event"])
+    elif "host_evidence" in value:
+        raise ValueError("host evidence attached to a non-host event")
     for key in EVIDENCE_FLAGS:
         if key in result and type(result[key]) is not bool:
             raise ValueError("invalid evidence quality flag")
@@ -478,6 +576,11 @@ class EventReader:
             }
             if isinstance(clients.get("error"), str) and clients["error"]:
                 status["client_attribution"]["error"] = clients["error"][:200]
+        if "host_monitoring" in raw:
+            try:
+                status["host_monitoring"] = host_status(raw["host_monitoring"])
+            except ValueError:
+                status["host_monitoring"] = {"enabled": True, "state_available": False}
         with database("security-outbox.sqlite3") as db:
             status["pending"] = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
             status["reader_counters"] = {
@@ -577,12 +680,14 @@ class EventStore:
         ):
             raise ValueError("invalid sensor metrics")
         now = time.time()
+        if "host_monitoring" in status:
+            status = dict(status, host_monitoring=host_status(status["host_monitoring"]))
         with database("security-events.sqlite3") as db:
             db.execute("BEGIN IMMEDIATE")
             for event in clean:
                 notification = (
                     "pending"
-                    if event["severity"] == "high" and not event["backfill"]
+                    if immediate_security_notification(event)
                     else "summary"
                 )
                 db.execute(

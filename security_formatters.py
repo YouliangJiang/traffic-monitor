@@ -4,7 +4,7 @@ from datetime import datetime
 import i18n
 import report
 import ip_data
-from security_events import SG, timestamp
+from security_events import SG, timestamp, HOST_KINDS
 
 WINDOWS = {1: "1h", 24: "24h", 168: "7d"}
 SIGNAL_KINDS = {
@@ -18,6 +18,14 @@ SIGNAL_KINDS = {
     "tls_unexpected_sni_persistent_source": "persistent",
     "reality_sni_unauthenticated": "unauth",
     "client_connection_interference": "interference",
+    "ssh_success_unrecognized": "ssh_unknown",
+    "ssh_success_new_source": "ssh_new_source",
+    "ssh_auth_monitor_unavailable": "ssh_reader",
+    "host_monitor_state_unavailable": "host_state",
+    "turn_allocation_new_source": "turn_new_source",
+    "stun_binding_surge": "stun_surge",
+    "stun_reflection_suspected": "stun_reflection",
+    "turn_rejection_spike": "turn_errors",
 }
 OUTCOMES = {
     "handshake_then_idle", "handshake_then_client_rst", "handshake_then_client_fin",
@@ -136,6 +144,9 @@ def duration(event):
 
 
 def signal_facts(event):
+    host = event.get("host_evidence")
+    if host:
+        return i18n.t("security.host.facts", module=report.h(i18n.t("security.host.module." + host["module"])), port=event["target_port"])
     seconds = duration(event)
     return i18n.t(
         "security.signal_facts" if seconds else "security.signal_facts_unknown",
@@ -151,6 +162,8 @@ def ranked(counts, limit):
 
 
 def connection_lines(event):
+    if event.get("host_evidence"):
+        return host_connection_lines(event)
     lines = []
     kind = event.get("event")
     if kind == "distributed_syn_without_clienthello_burst":
@@ -209,7 +222,7 @@ def notification(node, event):
     lines = [
         glyph
         + " <b>"
-        + i18n.t("security.signal." + severity)
+        + i18n.t(("security.host.priority." if event.get("host_evidence") else "security.signal.") + severity)
         + " · "
         + report.h(node)
         + "</b>",
@@ -278,14 +291,14 @@ def totals(rows, counts):
     return by_node, overall
 
 
-def verdict(overall, complete=True):
+def verdict(overall, complete=True, host=False):
     high, medium = overall["high"], overall["medium"]
     if high:
-        return "🔴 <b>" + i18n.t("security.verdict.high", count=high) + "</b>"
+        return "🔴 <b>" + i18n.t("security.host.verdict.high" if host else "security.verdict.high", count=high) + "</b>"
     if not complete:
         return "⚪ <b>" + i18n.t("security.verdict.incomplete") + "</b>"
     if medium:
-        return "🟠 <b>" + i18n.t("security.verdict.medium", count=medium) + "</b>"
+        return "🟠 <b>" + i18n.t("security.host.verdict.medium" if host else "security.verdict.medium", count=medium) + "</b>"
     return "🟢 <b>" + i18n.t("security.verdict.clear") + "</b>"
 
 
@@ -365,7 +378,7 @@ def overview(rows, risk):
     )
     lines = [
         "<b>" + i18n.t("security.title", window=window) + "</b>",
-        verdict(overall, complete),
+        verdict(overall, complete, any(event.get("event") in HOST_KINDS for event in risk["events"])),
     ]
     lines.append(
         i18n.t("security.window", start=moment(risk["start"]), end=moment(risk["end"]))
@@ -403,7 +416,7 @@ def daily(rows, risk, start, end):
         + " · "
         + i18n.t("security.daily_window"),
         verdict(
-            overall, all((row.get("security") or {}).get("available") for row in rows)
+            overall, all((row.get("security") or {}).get("available") for row in rows), any(event.get("event") in HOST_KINDS for event in risk["events"])
         ),
     ]
     lines.extend(node_lines(rows, by_node))
@@ -479,10 +492,40 @@ def diagnostics(rows):
                 suppressed=stats.get("KnownClientSignalsSuppressed", 0),
                 persistent=stats.get("PersistentSNISources", 0),
             ))
+        host = status.get("host_monitoring") or {}
+        if host.get("enabled"):
+            lines.append(i18n.t("security.host.state", state=i18n.t("security.healthy" if host.get("state_available") else "security.unavailable"), suppressed=host.get("suppressed_events", 0), failures=host.get("write_failures", 0)))
+            ssh = host.get("ssh_auth") or {}
+            if ssh.get("enabled"):
+                lines.append(i18n.t("security.host.ssh_status", state=i18n.t("security.healthy" if ssh.get("available") else "security.unavailable"), accepted=ssh.get("accepted", 0), new=ssh.get("new_source_accepted", 0), unknown=ssh.get("unknown_credential", 0), gaps=ssh.get("cursor_gaps", 0)))
+            stun = host.get("stun_turn") or {}
+            if stun.get("enabled"):
+                lines.append(i18n.t("security.host.stun_status", requests=stun.get("binding_requests", 0), replies=stun.get("binding_responses", 0), allocations=stun.get("allocation_successes", 0), challenges=stun.get("challenges_401", 0)+stun.get("challenges_438", 0), unresolved=stun.get("unresolved_challenges", 0), drops=stun.get("tcp_reassembly_drops", 0)+stun.get("source_capacity_drops", 0)))
         if "monitored_server_names" in status:
             names = status["monitored_server_names"]
             lines.append(i18n.t("security.sensor.scope", names=report.h(", ".join(names)[:500]) if names else i18n.t("security.sensor.all_sni")))
     return "\n".join(lines)
+
+
+def host_connection_lines(event):
+    detail = event["host_evidence"]
+    lines = []
+    if detail.get("user"):
+        lines.append(i18n.t("security.host.ssh_login", user=report.h(detail["user"]), method=report.h(detail.get("auth_method", "?"))))
+        if detail.get("key_fingerprint"):
+            lines.append(i18n.t("security.host.key", fingerprint=report.h(detail["key_fingerprint"])))
+        lines.append(i18n.t("security.host.baseline", key_match=i18n.t("security.host.yes" if detail.get("key_known") else "security.host.no"), source=i18n.t("security.host.yes" if detail.get("source_known") else "security.host.no")))
+    counters = detail.get("counters") or {}
+    if "binding_requests" in counters:
+        lines.append(i18n.t("security.host.binding", requests=counters.get("binding_requests", 0), responses=counters.get("binding_responses", 0), sources=counters.get("source_groups", 0), bytes=report.fmt_bytes(counters.get("reply_wire_bytes", 0)), windows=detail.get("sustained_windows", 0)))
+    if "rejections" in counters:
+        lines.append(i18n.t("security.host.rejections", errors=counters["rejections"], quota=counters.get("quota_or_capacity_errors", 0), unresolved=counters.get("unresolved_challenges", 0)))
+    if detail.get("transport"):
+        lines.append(i18n.t("security.host.transport", transport=report.h(detail["transport"])))
+    if detail.get("sources_truncated") or detail.get("capture_incomplete"):
+        lines.append(i18n.t("security.host.incomplete"))
+    lines.append(i18n.t("security.host.review_note"))
+    return lines
 
 
 def markup(node, identity):
