@@ -18,17 +18,23 @@ def build_snapshot(
     cap: Optional[int] = None,
     reset_set: bool = True,
     allow_cut: bool = True,
+    billing_mode: str = "both",
 ) -> dict[str, Any]:
     bootstrap = util.load_json(util.state_dir() / "bootstrap.json")
     try:
         reset_time = util.parse_reset_time(reset_time)
     except ValueError:
         reset_time = "00:00:00"
-    snap = report.collect_snapshot(iface, reset_day, bootstrap, reset_time=reset_time)
+    try:
+        mode = util.parse_billing_mode(billing_mode)
+    except ValueError:
+        mode = "both"
+    snap = report.collect_snapshot(iface, reset_day, bootstrap, reset_time=reset_time, billing_mode=mode)
     host = hostinfo.collect_host(iface)
-    used = snap.period_rx + snap.period_tx
+    period_total = snap.period_rx + snap.period_tx
+    billed = util.billed_bytes(snap.period_rx, snap.period_tx, mode)
     cut_state = cut.sync_desired(
-        used,
+        billed,
         cap,
         reset_day,
         snap.period_key,
@@ -43,7 +49,9 @@ def build_snapshot(
         "period_end": snap.period_end.isoformat(),
         "period_rx": snap.period_rx,
         "period_tx": snap.period_tx,
-        "period_total": used,
+        "period_total": period_total,
+        "period_billed": billed,
+        "billing_mode": mode,
         "today_rx": snap.today.rx,
         "today_tx": snap.today.tx,
         "today_total": snap.today.total,

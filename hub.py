@@ -59,6 +59,10 @@ class Hub:
             self.local_cap: Optional[int] = None
         else:
             self.local_cap = int(raw_cap)
+        try:
+            self.billing_mode = util.parse_billing_mode(util.env_opt("BILLING_MODE", "both"))
+        except ValueError:
+            self.billing_mode = "both"
         self.token = util.env("ADMIN_TOKEN")
         self.auth_path = Path(util.env_opt("AGENT_AUTH_FILE", "/etc/traffic-monitor-agents.json"))
         self.local_queue = queue.Queue(maxsize=8)
@@ -76,6 +80,7 @@ class Hub:
         for rec in self.nodes.values():
             rec.setdefault("reset_time", "00:00:00")
             rec.setdefault("reset_set", True)
+            rec.setdefault("billing_mode", "both")
             protocol.Billing.parse(rec)
         self._ensure_local()
         self.jobs_path = util.state_dir() / "jobs.json"
@@ -100,6 +105,7 @@ class Hub:
                 "reset_day": self.reset_day,
                 "reset_time": self.reset_time,
                 "reset_set": True,
+                "billing_mode": self.billing_mode,
                 "iface": self.iface,
                 "enabled": True,
                 "kind": "local",
@@ -140,8 +146,15 @@ class Hub:
         note: str = "",
         reset_time: str = "00:00:00",
         reset_set: bool = True,
+        billing_mode: str = "both",
     ) -> dict[str, Any]:
-        policy = protocol.Billing.parse({"cap_bytes": cap, "reset_day": reset_day, "reset_time": reset_time, "reset_set": reset_set})
+        policy = protocol.Billing.parse({
+            "cap_bytes": cap,
+            "reset_day": reset_day,
+            "reset_time": reset_time,
+            "reset_set": reset_set,
+            "billing_mode": billing_mode,
+        })
         name = util.normalize_node_name(name)
         if not util.valid_node_name(name):
             raise ValueError(i18n.t("hub.bad_name"))
@@ -153,6 +166,7 @@ class Hub:
                 "reset_day": policy.reset_day,
                 "reset_time": policy.reset_time,
                 "reset_set": policy.reset_set,
+                "billing_mode": policy.billing_mode,
                 "iface": iface or "eth0",
                 "enabled": True,
                 "kind": rec.get("kind") or "agent",
@@ -192,6 +206,13 @@ class Hub:
         rec = self._require(name)
         rec["cap_bytes"] = protocol.cap(cap)
         self._save()
+
+    @synchronized
+    def set_billing_mode(self, name: str, mode: str) -> str:
+        rec = self._require(name)
+        rec["billing_mode"] = protocol.billing_mode(mode)
+        self._save()
+        return rec["billing_mode"]
 
     @synchronized
     def set_reset(self, name: str, reset_day: int, reset_time: str = "00:00:00") -> None:
@@ -396,6 +417,7 @@ class Hub:
         reset_day = int(rec.get("reset_day") or self.reset_day)
         reset_time = rec.get("reset_time") or self.reset_time
         reset_set = bool(rec.get("reset_set", True))
+        billing_mode = protocol.billing_mode(rec.get("billing_mode"))
         allow_cut = bool(rec.get("enabled", True))
         specs = util.normalize_svc_list(rec.get("svc"))
         cap = rec.get("cap_bytes")
@@ -411,6 +433,7 @@ class Hub:
             cap=cap,
             reset_set=reset_set,
             allow_cut=allow_cut,
+            billing_mode=billing_mode,
         )
         snap["name"] = self.local_name
         self.put_snapshot(self.local_name, snap)
@@ -560,7 +583,13 @@ class Hub:
             sample_age = now - captured.timestamp() if captured else float("inf")
             online = bool(last_seen and now - last_seen <= STALE_AFTER and -30 <= sample_age <= STALE_AFTER and snap.get("ledger_ok") is True)
             cap = rec.get("cap_bytes")
-            used = int(snap.get("period_total") or 0)
+            billing_mode = protocol.billing_mode(rec.get("billing_mode"))
+            if billing_mode == "out":
+                used = int(snap.get("period_tx") or 0)
+            elif "period_rx" in snap or "period_tx" in snap:
+                used = int(snap.get("period_rx") or 0) + int(snap.get("period_tx") or 0)
+            else:
+                used = int(snap.get("period_total") or 0)
             specs = util.normalize_svc_list(rec.get("svc"))
             rows.append(
                 {
@@ -571,6 +600,7 @@ class Hub:
                     "reset_day": rec.get("reset_day") or 1,
                     "reset_time": rec.get("reset_time") or "00:00:00",
                     "reset_set": bool(rec.get("reset_set", True)),
+                    "billing_mode": billing_mode,
                     "iface": rec.get("iface") or "eth0",
                     "note": rec.get("note") or "",
                     "svc": specs,
@@ -818,6 +848,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "reset_day": rec.get("reset_day") or 1,
                     "reset_time": rec.get("reset_time") or "00:00:00",
                     "reset_set": bool(rec.get("reset_set", True)),
+                    "billing_mode": protocol.billing_mode(rec.get("billing_mode")),
                     "enabled": bool(rec.get("enabled", True)),
                 },
             )
@@ -852,6 +883,7 @@ class HubHandler(BaseHTTPRequestHandler):
                         str(body.get("note") or ""),
                         str(body.get("reset_time") or "00:00:00"),
                         reset_set,
+                        body.get("billing_mode", "both"),
                     )
                     self._send(200, {"ok": True, "node": rec, "name": util.normalize_node_name(name)})
                     return
@@ -868,8 +900,17 @@ class HubHandler(BaseHTTPRequestHandler):
                     self._send(200, {"ok": True})
                     return
                 if action == "cap":
-                    HUB.set_cap(name, body.get("cap_bytes"))
+                    if "billing_mode" in body and body.get("billing_mode") is not None:
+                        mode = protocol.billing_mode(body.get("billing_mode"))
+                        HUB.set_cap(name, body.get("cap_bytes"))
+                        HUB.set_billing_mode(name, mode)
+                    else:
+                        HUB.set_cap(name, body.get("cap_bytes"))
                     self._send(200, {"ok": True})
+                    return
+                if action == "billing_mode":
+                    mode = HUB.set_billing_mode(name, body.get("billing_mode"))
+                    self._send(200, {"ok": True, "billing_mode": mode})
                     return
                 if action == "reset":
                     HUB.set_reset(

@@ -15,6 +15,7 @@ def main():
     parser.add_argument('--name', required=True)
     parser.add_argument('--cap')
     parser.add_argument('--reset')
+    parser.add_argument('--billing-mode')
     parser.add_argument('--iface', default='eth0')
     parser.add_argument('--credentials', action='store_true', help='Emit credentials for a private deployment pipe')
     args = parser.parse_args()
@@ -41,9 +42,19 @@ def main():
     except util.HubError as exc:
         if exc.code != 404:
             raise
-        existing = {'cap_bytes': None, 'reset_day': 1, 'reset_time': '00:00:00', 'reset_set': False}
+        existing = {'cap_bytes': None, 'reset_day': 1, 'reset_time': '00:00:00', 'reset_set': False, 'billing_mode': 'both'}
     day, clock = util.parse_reset(args.reset) if args.reset else (existing['reset_day'], existing['reset_time'])
-    policy = {'action': 'add', 'name': name, 'iface': args.iface, 'cap_bytes': util.parse_cap(args.cap) if args.cap else existing['cap_bytes'], 'reset_day': day, 'reset_time': clock, 'reset_set': True if args.reset else existing['reset_set']}
+    mode = util.parse_billing_mode(args.billing_mode) if args.billing_mode else existing.get('billing_mode', 'both')
+    policy = {
+        'action': 'add',
+        'name': name,
+        'iface': args.iface,
+        'cap_bytes': util.parse_cap(args.cap) if args.cap else existing['cap_bytes'],
+        'reset_day': day,
+        'reset_time': clock,
+        'reset_set': True if args.reset else existing['reset_set'],
+        'billing_mode': mode,
+    }
     util.http_json('POST', base + '/v1/nodes', admin, policy)
     if existing.get('enabled') is False:
         util.http_json('POST', base + '/v1/nodes', admin, {'action':'disable', 'name':name})

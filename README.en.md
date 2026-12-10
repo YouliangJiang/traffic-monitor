@@ -20,12 +20,13 @@ Tap **中文** / **English** on a message to switch UI language. The choice is s
 
 ## How traffic is counted
 
-- Read rx/tx bytes for a chosen NIC (default `eth0`) from `/proc/net/dev`. Inbound and outbound both count.
+- Read rx/tx bytes for a chosen NIC (default `eth0`) from `/proc/net/dev`. Both raw inbound and outbound counters are always stored.
+- Billing direction is per node: `both` (in+out, default) or `out` (outbound/egress only, e.g. GCP VMs). In `out` mode, monthly cap percentage, 80% alerts, 90% cutoff, and overview usage count outbound bytes only, while node details still show inbound, outbound, and raw total.
 - Deltas are stored on one timeline in `/var/lib/traffic-monitor/traffic.sqlite3`. A day-only reset means `00:00:00`. If the monitor process dies briefly but the host does not reboot, the kernel counters remain and the next sample fills the gap.
-- Billing periods use the host timezone (`timedatectl`). The reset instant is `BILLING_RESET_DAY` plus optional `BILLING_RESET_TIME` (`HH`, `HH:MM`, or `HH:MM:SS`; omitted minutes and seconds are 0, a day alone is `00:00:00`). Caps are **decimal** (`2T` = 2×10¹² bytes), matching most cloud "plan includes in+out" wording.
+- Billing periods use the host timezone (`timedatectl`). The reset instant is `BILLING_RESET_DAY` plus optional `BILLING_RESET_TIME` (`HH`, `HH:MM`, or `HH:MM:SS`; omitted minutes and seconds are 0, a day alone is `00:00:00`). Caps are **decimal** (`2T` = 2×10¹² bytes), matching most cloud billing conventions.
 - First install writes `bootstrap.json` so usage since the current boot, before the monitor was installed, can be included.
 
-This is an early-warning ledger, not a cloud invoice. A short gap is lost between the last sample and shutdown; hypervisor billing and the host NIC also differ in normal ways. If overage is egress-only, look at the outbound figure separately.
+This is an early-warning ledger, not a cloud invoice. A short gap is lost between the last sample and shutdown; hypervisor billing and the host NIC also differ in normal ways.
 
 
 ## Cutoff when the monthly cap is nearly gone
@@ -105,8 +106,9 @@ Send the bot a message first, then set `TELEGRAM_CHAT_ID`. After that, prefer th
 | NIC or `/net name` | Sample current NIC occupancy for ~3s, **no generated traffic** |
 | Speed test or `/bw name [seconds]` | Download/upload via Cloudflare (public bandwidth) |
 | Latency or `/rtt name` | Ping fixed addresses in Europe, the US, China, and Southeast Asia |
-| `/add name cap=2T reset=27` | Add to coverage; `reset=27T08:00:00` for seconds |
-| `/cap name 500G` | Change cap; cap+reset arms 90% cutoff |
+| `/add name cap=2T reset=27` | Add to coverage; `reset=27T08:00:00` for seconds; add `bill=out` for egress-only |
+| `/cap name 500G` | Change cap (optional `out`/`both`); cap+reset arms 90% cutoff |
+| `/bill name out\|both` | Change billing mode: `out` (outbound only) or `both` (in+out) |
 | `/reset name 27` | Change the reset instant in the host timezone |
 | `/off` `/on` | Disable / enable (still listed) |
 | `/kick name` | Remove; needs `/add` to return |
@@ -151,6 +153,7 @@ See `traffic-monitor.env.example`. Do not commit a filled-in copy.
 | `HOST_LABEL` | Name shown in Telegram; empty uses `NODE_NAME`, then hostname |
 | `BILLING_RESET_DAY` | Reset day in the host timezone (1–31) |
 | `BILLING_RESET_TIME` | Local `HH[:MM[:SS]]` that day; omitted fields are 0 |
+| `BILLING_MODE` | Billing direction: `both` (in+out, default) or `out` (egress only) |
 | `MONTHLY_CAP_BYTES` | Cap in bytes; `0` means unlimited and no cutoff |
 | `SECURITY_PROVIDER` | Local security event source; leave empty to disable ingestion |
 | `SECURITY_EVENT_LOG` / `SECURITY_STATUS_FILE` | Local JSONL and atomic sensor status paths |

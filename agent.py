@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 import cut
 import hostinfo
+import jp_link
 import snapshot
 import util
 import security_events
@@ -29,16 +30,24 @@ def _reset_time() -> str:
         return "00:00:00"
 
 
+def _billing_mode() -> str:
+    try:
+        return util.parse_billing_mode(util.env_opt("BILLING_MODE", "both"))
+    except ValueError:
+        return "both"
+
+
 def _billing_path():
     return util.state_dir() / "billing.json"
 
 
-def load_billing() -> tuple[Optional[int], int, str, bool]:
+def load_billing() -> tuple[Optional[int], int, str, bool, str]:
     """Hub inventory wins once a sync has been saved. Env is only the first boot."""
     cap = _cap()
     reset_day = util.env_int("BILLING_RESET_DAY", 1)
     reset_time = _reset_time()
     reset_set = bool(util.env_opt("BILLING_RESET_DAY"))
+    billing_mode = _billing_mode()
     saved = _read_billing()
     if isinstance(saved, dict) and saved:
         if "cap_bytes" in saved:
@@ -53,7 +62,12 @@ def load_billing() -> tuple[Optional[int], int, str, bool]:
                 pass
         if "reset_set" in saved:
             reset_set = bool(saved.get("reset_set"))
-    return cap, reset_day, reset_time, reset_set
+        if saved.get("billing_mode"):
+            try:
+                billing_mode = util.parse_billing_mode(str(saved["billing_mode"]))
+            except ValueError:
+                pass
+    return cap, reset_day, reset_time, reset_set, billing_mode
 
 
 def _read_billing() -> dict:
@@ -66,13 +80,22 @@ def install_push() -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def store_billing(cap: Optional[int], reset_day: int, reset_time: str, reset_set: bool, enabled: bool = True, kicked: bool = False) -> None:
+def store_billing(
+    cap: Optional[int],
+    reset_day: int,
+    reset_time: str,
+    reset_set: bool,
+    enabled: bool = True,
+    kicked: bool = False,
+    billing_mode: str = "both",
+) -> None:
     prev = _read_billing()
     payload = {
         "cap_bytes": cap,
         "reset_day": int(reset_day),
         "reset_time": reset_time,
         "reset_set": bool(reset_set),
+        "billing_mode": util.parse_billing_mode(billing_mode),
         "enabled": enabled,
         "kicked": kicked,
     }
@@ -129,9 +152,10 @@ def main() -> None:
     if not util.valid_node_name(name):
         raise SystemExit("invalid NODE_NAME")
     iface = util.env_opt("TRAFFIC_IFACE", "eth0")
-    cap, day, clock, reset_set = load_billing()
+    probe_jp_link = util.env_opt("TRAFFIC_JP_LINK", "0") == "1"
+    cap, day, clock, reset_set, billing_mode = load_billing()
     saved = _read_billing()
-    configuration = {"cap": cap, "day": day, "clock": clock, "reset_set": reset_set, "enabled": bool(saved.get("enabled", True)), "kicked": bool(saved.get("kicked", False)), "svc": []}
+    configuration = {"cap": cap, "day": day, "clock": clock, "reset_set": reset_set, "billing_mode": billing_mode, "enabled": bool(saved.get("enabled", True)), "kicked": bool(saved.get("kicked", False)), "svc": []}
     lock, wake, ready = threading.Lock(), threading.Event(), threading.Event()
     current = {"snapshot": None}
 
@@ -140,7 +164,9 @@ def main() -> None:
             with lock:
                 config = dict(configuration)
             try:
-                snap = snapshot.build_snapshot(iface, config["day"], config["svc"], reset_time=config["clock"], cap=config["cap"], reset_set=config["reset_set"], allow_cut=config["enabled"] and not config["kicked"])
+                snap = snapshot.build_snapshot(iface, config["day"], config["svc"], reset_time=config["clock"], cap=config["cap"], reset_set=config["reset_set"], allow_cut=config["enabled"] and not config["kicked"], billing_mode=config["billing_mode"])
+                if probe_jp_link:
+                    jp_link.update_service(snap["svc"])
                 with lock:
                     current["snapshot"] = snap
                 ready.set()
@@ -182,10 +208,15 @@ def main() -> None:
                 cache[pending_result["id"]]["confirmed"] = True
                 util.save_json(cache_path, cache)
                 pending_result = None
+            raw_mode = body.get("billing_mode")
+            try:
+                synced_mode = util.parse_billing_mode(str(raw_mode)) if raw_mode is not None else "both"
+            except ValueError:
+                synced_mode = "both"
             with lock:
-                configuration.update(cap=body.get("cap_bytes"), day=int(body.get("reset_day") or 1), clock=body.get("reset_time") or "00:00:00", reset_set=bool(body.get("reset_set", True)), enabled=bool(body.get("enabled", True)), kicked=False, svc=util.normalize_svc_list(body.get("svc")))
+                configuration.update(cap=body.get("cap_bytes"), day=int(body.get("reset_day") or 1), clock=body.get("reset_time") or "00:00:00", reset_set=bool(body.get("reset_set", True)), billing_mode=synced_mode, enabled=bool(body.get("enabled", True)), kicked=False, svc=util.normalize_svc_list(body.get("svc")))
                 updated = dict(configuration)
-            store_billing(updated["cap"], updated["day"], updated["clock"], updated["reset_set"], updated["enabled"], False)
+            store_billing(updated["cap"], updated["day"], updated["clock"], updated["reset_set"], updated["enabled"], False, updated["billing_mode"])
             if any(config[key] != updated[key] for key in configuration):
                 wake.set()
             jobs = body.get("jobs") or []
@@ -200,7 +231,7 @@ def main() -> None:
                 with lock:
                     configuration.update(kicked=True, enabled=False)
                     updated = dict(configuration)
-                store_billing(updated["cap"], updated["day"], updated["clock"], updated["reset_set"], False, True)
+                store_billing(updated["cap"], updated["day"], updated["clock"], updated["reset_set"], False, True, updated["billing_mode"])
                 wake.set()
             else:
                 traceback.print_exc()

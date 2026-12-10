@@ -37,19 +37,55 @@ def _status(row: dict[str, Any]) -> str:
     return "stale"
 
 
+def _billing_mode(row: dict[str, Any]) -> str:
+    try:
+        return util.parse_billing_mode(str(row.get("billing_mode") or "both"))
+    except ValueError:
+        return "both"
+
+
+def _disk_cells(snap: dict[str, Any]) -> tuple[str, str, str, str]:
+    total = int(snap.get("disk_total") or 0)
+    used = int(snap.get("disk_used") or 0)
+    avail = int(snap.get("disk_avail") or 0)
+    if total <= 0:
+        blank = f"{'--':>7}"
+        return blank, blank, blank, f"{'--':>5}"
+    pct = max(0.0, min(100.0, 100.0 * used / total))
+    return _short_bytes(used), _short_bytes(total), _short_bytes(avail), f"{pct:4.0f}%"
+
+
+def _disk_brief(snap: dict[str, Any]) -> str:
+    total = int(snap.get("disk_total") or 0)
+    used = int(snap.get("disk_used") or 0)
+    if total <= 0:
+        return "DISK --"
+    pct = max(0.0, min(100.0, 100.0 * used / total))
+    return f"DISK {report.fmt_bytes(used)}/{report.fmt_bytes(total)} {pct:.0f}%"
+
+
 def fleet_overview(rows: list[dict[str, Any]], title: Optional[str] = None) -> str:
     title = title or i18n.t("fleet.title")
     if not rows:
         return i18n.t("fleet.empty", title=title)
+    col = max(14, min(16, max(len(str(row.get("name") or "")) for row in rows)))
     lines = [
-        f"{'node':<14} {'used':>7} {'cap':>6} {'pct':>5} {'cpu':>4} {'mem':>4} st",
-        "-" * 50,
+        f"{'node':<{col}} {'used':>7} {'cap':>6} {'pct':>5} {'cpu':>4} {'mem':>4} st",
+        "-" * (col + 36),
+    ]
+    disk_lines = [
+        f"{'node':<{col}} {'used':>7} {'total':>7} {'free':>7} {'pct':>5}",
+        "-" * (col + 30),
     ]
     used_all = 0
     capped = 0
     online = 0
+    outbound_nodes: list[str] = []
     for row in rows:
         snap = row.get("snapshot") or {}
+        mode = _billing_mode(row)
+        if mode == "out":
+            outbound_nodes.append(row["name"])
         used = int(row.get("used") or 0)
         used_all += used
         cap = row.get("cap_bytes")
@@ -61,16 +97,32 @@ def fleet_overview(rows: list[dict[str, Any]], title: Optional[str] = None) -> s
         mem = _mem_pct(snap)
         cap_s = "    ∞" if not cap else _short_bytes(cap)
         lines.append(
-            f"{row['name'][:14]:<14} {_short_bytes(used):>7} {cap_s:>6} {pct_s:>5} "
+            f"{row['name'][:col]:<{col}} {_short_bytes(used):>7} {cap_s:>6} {pct_s:>5} "
             f"{cpu:3.0f}% {mem:3.0f}% {_status(row):>4}"
+        )
+        disk_used, disk_total, disk_free, disk_pct = _disk_cells(snap)
+        disk_lines.append(
+            f"{row['name'][:col]:<{col}} {disk_used:>7} {disk_total:>7} {disk_free:>7} {disk_pct:>5}"
         )
         if row.get("online") and row.get("enabled", True):
             online += 1
     cap_line = i18n.t("fleet.unlimited") if not capped else report.fmt_bytes(capped)
+    outbound_note = (
+        "\n"
+        + i18n.t(
+            "fleet.outbound_note",
+            nodes=i18n.t("sep.list").join(report.h(name) for name in outbound_nodes),
+        )
+        if outbound_nodes
+        else ""
+    )
     return (
         f"{title}\n"
         f"{i18n.t('fleet.summary', online=online, total=len(rows), cap=cap_line, used=report.fmt_bytes(used_all))}\n\n"
-        f"<pre>" + "\n".join(lines) + "</pre>\n\n"
+        f"<pre>" + "\n".join(lines) + "</pre>"
+        f"{outbound_note}\n\n"
+        f"{i18n.t('fleet.disk_title')}\n"
+        f"<pre>" + "\n".join(disk_lines) + "</pre>\n\n"
         f"{i18n.t('fleet.hint')}"
     )
 
@@ -150,18 +202,22 @@ def node_detail(row: dict[str, Any]) -> str:
     snap = row.get("snapshot") or {}
     if not snap:
         return i18n.t("node.no_heartbeat", name=report.h(row["name"]))
+    mode = _billing_mode(row)
     cap = row.get("cap_bytes")
-    used = int(row.get("used") or 0)
+    rx = int(snap.get("period_rx") or 0)
+    tx = int(snap.get("period_tx") or 0)
+    total = int(snap.get("period_total") if snap.get("period_total") is not None else rx + tx)
+    used = int(row["used"]) if row.get("used") is not None else util.billed_bytes(rx, tx, mode)
     pct = row.get("pct")
     if cap:
         table = "\n".join(
             [
-                i18n.t("node.traffic"),
-                i18n.t("pre.row_in", label=i18n.t("node.in"), value=report.fmt_gb(int(snap.get("period_rx") or 0))),
-                i18n.t("pre.row_out", label=i18n.t("node.out"), value=report.fmt_gb(int(snap.get("period_tx") or 0))),
-                i18n.t("pre.row_total", label=i18n.t("node.total"), value=report.fmt_gb(used)),
+                i18n.t("node.traffic_out" if mode == "out" else "node.traffic"),
+                i18n.t("pre.row_in", label=i18n.t("node.in"), value=report.fmt_gb(rx)),
+                i18n.t("pre.row_out", label=i18n.t("node.out"), value=report.fmt_gb(tx)),
+                i18n.t("pre.row_total", label=i18n.t("node.total"), value=report.fmt_gb(total)),
                 i18n.t(
-                    "report.quota",
+                    "report.quota_out" if mode == "out" else "report.quota",
                     used=report.fmt_gb_num(used),
                     cap=int(round(cap / 1_000_000_000)),
                     pct=pct or 0,
@@ -185,14 +241,14 @@ def node_detail(row: dict[str, Any]) -> str:
     else:
         table = "\n".join(
             [
-                i18n.t("node.traffic_unlimited"),
-                i18n.t("pre.row_in", label=i18n.t("node.in"), value=report.fmt_gb(int(snap.get("period_rx") or 0))),
-                i18n.t("pre.row_out", label=i18n.t("node.out"), value=report.fmt_gb(int(snap.get("period_tx") or 0))),
-                i18n.t("pre.row_total", label=i18n.t("node.total"), value=report.fmt_gb(used)),
+                i18n.t("node.traffic_unlimited_out" if mode == "out" else "node.traffic_unlimited"),
+                i18n.t("pre.row_in", label=i18n.t("node.in"), value=report.fmt_gb(rx)),
+                i18n.t("pre.row_out", label=i18n.t("node.out"), value=report.fmt_gb(tx)),
+                i18n.t("pre.row_total", label=i18n.t("node.total"), value=report.fmt_gb(total)),
             ]
         )
         bar = ""
-        cap_note = i18n.t("node.unlimited_note")
+        cap_note = i18n.t("node.unlimited_note_out" if mode == "out" else "node.unlimited_note")
     mem_used = int(snap.get("mem_total") or 0) - int(snap.get("mem_available") or 0)
     mem_total = int(snap.get("mem_total") or 0)
     net_extra = ""
@@ -222,7 +278,7 @@ def node_detail(row: dict[str, Any]) -> str:
         + f"{cap_note}\n\n"
         + f"CPU {float(snap.get('cpu_pct') or 0):.0f}%  "
         + f"MEM {hostinfo.fmt_mib(mem_used)}/{hostinfo.fmt_mib(mem_total)}  "
-        + f"DISK {report.fmt_bytes(int(snap.get('disk_used') or 0))}\n"
+        + f"{_disk_brief(snap)}\n"
         + f"NET ↓{hostinfo.fmt_bps(float(snap.get('net_rx_bps') or 0))}  "
         + f"↑{hostinfo.fmt_bps(float(snap.get('net_tx_bps') or 0))}"
         + f"{net_extra}\n"
@@ -286,7 +342,7 @@ def metric_block(row: dict[str, Any], kind: str) -> str:
         )
     if kind == "today":
         return i18n.t(
-            "metric.today",
+            "metric.today_out" if _billing_mode(row) == "out" else "metric.today",
             name=report.h(name),
             rx=report.fmt_gb(int(snap.get("today_rx") or 0)),
             tx=report.fmt_gb(int(snap.get("today_tx") or 0)),
@@ -382,11 +438,19 @@ def rtt_result(name: str, data: dict[str, Any]) -> str:
     )
 
 
-def add_help(name: str, hub_url: str, cap_text: str, reset_day: int, reset_time: str = "00:00:00") -> str:
+def add_help(
+    name: str,
+    hub_url: str,
+    cap_text: str,
+    reset_day: int,
+    reset_time: str = "00:00:00",
+    billing_mode: str = "both",
+) -> str:
     return i18n.t(
         "add.done",
         name=report.h(name),
         cap=report.h(cap_text),
         reset=report.h(util.format_reset(reset_day, reset_time)),
+        billing=report.h(util.format_billing_mode(billing_mode)),
         hub=report.h(hub_url),
     )

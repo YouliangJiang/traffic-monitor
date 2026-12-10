@@ -13,6 +13,22 @@ import time
 ROOT = Path(__file__).resolve().parent
 
 
+def _pack_lf(bundle, path, arcname):
+    """Pack release files with LF endings so a Windows checkout can install on Linux."""
+    if '__pycache__' in path.name:
+        return
+    if path.is_dir():
+        for child in sorted(path.iterdir()):
+            _pack_lf(bundle, child, arcname + '/' + child.name)
+        return
+    data = path.read_bytes().replace(b'\r\n', b'\n')
+    info = tarfile.TarInfo(arcname)
+    info.size = len(data)
+    info.mtime = int(path.stat().st_mtime)
+    info.mode = 0o644
+    bundle.addfile(info, io.BytesIO(data))
+
+
 def ssh(target, command, payload=None, timeout=120):
     result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', target, command], input=payload, capture_output=True, timeout=timeout)
     if result.returncode:
@@ -152,6 +168,7 @@ def main():
     parser.add_argument('--name')
     parser.add_argument('--cap')
     parser.add_argument('--reset')
+    parser.add_argument('--billing-mode')
     parser.add_argument('--iface')
     parser.add_argument('--security-provider', choices=['xray_honeypot','off'])
     args=parser.parse_args()
@@ -179,7 +196,7 @@ def main():
         archive=io.BytesIO()
         with tarfile.open(fileobj=archive,mode='w:gz') as bundle:
             for path in sorted(ROOT.glob('*.py'))+[ROOT/'install-host.sh',ROOT/'locales',ROOT/'systemd',ROOT/'data']:
-                bundle.add(path,arcname=path.name,filter=lambda entry:None if '__pycache__' in entry.name else entry)
+                _pack_lf(bundle, path, path.name)
         ssh(target,'sudo -n tar -xzf - -C '+shlex.quote(stage),archive.getvalue())
         updates={key:settings[key] for key in ['TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','ADMIN_TOKEN','AGENT_TOKEN'] if settings.get(key)}
         if args.security_provider:
@@ -193,6 +210,7 @@ def main():
                 command=['sudo','-n','python3','/opt/traffic-monitor/enroll-agent.py','--name',node,'--iface',iface,'--credentials']
                 if args.cap:command+=['--cap',args.cap]
                 if args.reset:command+=['--reset',args.reset]
+                if args.billing_mode:command+=['--billing-mode',args.billing_mode]
                 credentials=json.loads(ssh(hub_host,shlex.join(command)))
                 python(target,UPDATE_ENV,credentials)
                 cert=ssh(hub_host,'sudo -n cat /var/lib/traffic-monitor/hub.crt')
@@ -203,6 +221,7 @@ def main():
         if role=='agent':command+=['--hub',hub]
         if args.cap:command+=['--cap',args.cap]
         if args.reset:command+=['--reset',args.reset]
+        if args.billing_mode:command+=['--billing-mode',args.billing_mode]
         ssh(target,shlex.join(command))
         for attempt in range(20):
             result=python(target,HEALTH,{'role':role})

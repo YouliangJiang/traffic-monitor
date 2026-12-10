@@ -16,19 +16,34 @@ def cap(value: Any) -> Optional[int]:
     return None if value is None else integer(value, 'cap_bytes', 1, 10**18)
 
 
+def billing_mode(value: Any) -> str:
+    if value is None:
+        return 'both'
+    if type(value) is not str or value not in util.BILLING_MODES:
+        raise ValueError('invalid billing_mode')
+    return value
+
+
 @dataclass(frozen=True)
 class Billing:
     cap_bytes: Optional[int]
     reset_day: int
     reset_time: str = '00:00:00'
     reset_set: bool = True
+    billing_mode: str = 'both'
 
     @classmethod
     def parse(cls, value: dict[str, Any]) -> 'Billing':
         flag = value.get('reset_set', True)
         if type(flag) is not bool:
             raise ValueError('invalid reset_set')
-        return cls(cap(value.get('cap_bytes')), integer(value.get('reset_day', 1), 'reset_day', 1, 31), util.parse_reset_time(value.get('reset_time') or '00:00:00'), flag)
+        return cls(
+            cap(value.get('cap_bytes')),
+            integer(value.get('reset_day', 1), 'reset_day', 1, 31),
+            util.parse_reset_time(value.get('reset_time') or '00:00:00'),
+            flag,
+            billing_mode(value.get('billing_mode')),
+        )
 
 
 def snapshot(value: Any) -> dict[str, Any]:
@@ -38,6 +53,11 @@ def snapshot(value: Any) -> dict[str, Any]:
         integer(value.get(key), key, 0, 10**18)
     if value['period_total'] != value['period_rx'] + value['period_tx']:
         raise ValueError('inconsistent period_total')
+    mode = billing_mode(value.get('billing_mode'))
+    if 'period_billed' in value and value['period_billed'] is not None:
+        billed = integer(value['period_billed'], 'period_billed', 0, 10**18)
+        if billed != util.billed_bytes(value['period_rx'], value['period_tx'], mode):
+            raise ValueError('inconsistent period_billed')
     for key in ['ts', 'period_start', 'period_end']:
         from report import parse_iso_datetime
         if not isinstance(value.get(key), str) or parse_iso_datetime(value[key]) is None:

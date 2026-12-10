@@ -18,6 +18,19 @@ NODE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 MAX_SVC = 4
 MAX_SVC_PORTS = 8
 CAP_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kmgt]i?b?)?$", re.I)
+BILLING_MODES = ("both", "out")
+_BILLING_MODE_ALIASES = {
+    "both": "both",
+    "all": "both",
+    "bidir": "both",
+    "bidirectional": "both",
+    "in+out": "both",
+    "rx+tx": "both",
+    "out": "out",
+    "outbound": "out",
+    "egress": "out",
+    "tx": "out",
+}
 
 
 def local_tz():
@@ -203,6 +216,31 @@ def format_cap(cap: Optional[int]) -> str:
     from report import fmt_bytes
 
     return fmt_bytes(cap)
+
+
+def parse_billing_mode(text: Any) -> str:
+    if not isinstance(text, str):
+        import i18n
+
+        raise ValueError(i18n.t("error.bad_billing_mode", text=text))
+    raw = text.strip().lower().replace(" ", "")
+    mode = _BILLING_MODE_ALIASES.get(raw)
+    if mode is None:
+        import i18n
+
+        raise ValueError(i18n.t("error.bad_billing_mode", text=text))
+    return mode
+
+
+def format_billing_mode(mode: str) -> str:
+    import i18n
+
+    return i18n.t("billing.out" if parse_billing_mode(mode) == "out" else "billing.both")
+
+
+def billed_bytes(rx: int, tx: int, billing_mode: str = "both") -> int:
+    mode = parse_billing_mode(billing_mode)
+    return int(tx) if mode == "out" else int(rx) + int(tx)
 
 
 def parse_svc_name(text: str) -> str:

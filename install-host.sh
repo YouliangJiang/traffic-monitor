@@ -21,6 +21,7 @@ HUB_URL_FLAG=
 NODE_NAME_FLAG=
 CAP_FLAG=
 RESET_FLAG=
+BILLING_MODE_FLAG=
 IFACE_FLAG=eth0
 
 while [[ $# -gt 0 ]]; do
@@ -30,6 +31,7 @@ while [[ $# -gt 0 ]]; do
         --name) NODE_NAME_FLAG=${2:?}; shift 2 ;;
         --cap) CAP_FLAG=${2:?}; shift 2 ;;
         --reset) RESET_FLAG=${2:?}; shift 2 ;;
+        --billing-mode) BILLING_MODE_FLAG=${2:?}; shift 2 ;;
         --iface) IFACE_FLAG=${2:?}; shift 2 ;;
         -h|--help)
             cat <<'EOF'
@@ -40,6 +42,7 @@ usage: install-host.sh --role hub|agent [options]
   --name NAME        node name, e.g. sg
   --cap 2T|500G|unlimited
   --reset 27|27T08:00:00   Host local time; time defaults to 00:00:00
+  --billing-mode both|out  Billing direction: both (in+out) or out (egress only)
   --iface eth0
 EOF
             exit 0
@@ -61,7 +64,7 @@ if [[ "$ROLE" == agent && -z "$HUB_URL_FLAG" && -z "${FLEET_HUB_URL:-}" && ! -f 
 fi
 
 bundle_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-for required in runtime_assets.py maintenance.py ip_enrichment.py ip_data.py update_ip_data.py data/ip-rules.json data/journald-traffic-security.conf data/journald-traffic-security-limits.conf data/xray-guard.logrotate security_events.py security_formatters.py protocol.py enroll-agent.py report.py bot.py hub.py agent.py hostinfo.py util.py snapshot.py formatters.py counters.py tlsutil.py i18n.py cut.py cutctl.py \
+for required in runtime_assets.py maintenance.py ip_enrichment.py ip_data.py update_ip_data.py data/ip-rules.json data/journald-traffic-security.conf data/journald-traffic-security-limits.conf data/xray-guard.logrotate security_events.py security_formatters.py protocol.py enroll-agent.py report.py bot.py hub.py agent.py hostinfo.py jp_link.py util.py snapshot.py formatters.py counters.py tlsutil.py i18n.py cut.py cutctl.py \
     locales/zh.json locales/en.json \
     systemd/traffic-hub.service systemd/traffic-bot.service systemd/traffic-agent.service \
     systemd/traffic-monitor.service systemd/traffic-monitor.timer \
@@ -94,6 +97,7 @@ export INSTALL_HUB_URL=${HUB_URL_FLAG:-${FLEET_HUB_URL:-}}
 export INSTALL_NODE_NAME=$NODE_NAME_FLAG
 export INSTALL_CAP=$CAP_FLAG
 export INSTALL_RESET=$RESET_FLAG
+export INSTALL_BILLING_MODE=$BILLING_MODE_FLAG
 export INSTALL_IFACE=$IFACE_FLAG
 
 python3 - "$bundle_dir" <<'PY'
@@ -157,6 +161,14 @@ else:
         reset_time = util.parse_reset_time(keep("BILLING_RESET_TIME", "00:00:00"))
     except ValueError:
         reset_time = "00:00:00"
+billing_mode_spec = os.environ.get("INSTALL_BILLING_MODE") or ""
+if billing_mode_spec:
+    billing_mode = util.parse_billing_mode(billing_mode_spec)
+else:
+    try:
+        billing_mode = util.parse_billing_mode(keep("BILLING_MODE", "both"))
+    except ValueError:
+        billing_mode = "both"
 port = int(keep("HUB_PORT", "8788") or "8788")
 hub_url = tlsutil.as_https(
     os.environ.get("INSTALL_HUB_URL") or keep("FLEET_HUB_URL") or keep("HUB_URL") or "",
@@ -179,6 +191,7 @@ merged = {
     "TRAFFIC_IFACE": iface,
     "BILLING_RESET_DAY": str(reset_day),
     "BILLING_RESET_TIME": reset_time,
+    "BILLING_MODE": billing_mode,
     "MONTHLY_CAP_BYTES": cap_bytes,
     "DAILY_REPORT_HOUR_UTC": keep("DAILY_REPORT_HOUR_UTC", "16"),
     "HOST_LABEL": keep("HOST_LABEL"),
@@ -197,6 +210,8 @@ merged = {
     "SECURITY_PROVIDER": keep("SECURITY_PROVIDER"),
     "SECURITY_EVENT_LOG": keep("SECURITY_EVENT_LOG"),
     "SECURITY_STATUS_FILE": keep("SECURITY_STATUS_FILE"),
+    "SECURITY_NOTIFY_MEDIUM_KINDS": keep("SECURITY_NOTIFY_MEDIUM_KINDS"),
+    "TRAFFIC_JP_LINK": keep("TRAFFIC_JP_LINK"),
     "IP_DATA_DIR": keep("IP_DATA_DIR"),
     "IP_CONTEXT_ONLINE": keep("IP_CONTEXT_ONLINE"),
 }
@@ -265,7 +280,8 @@ if not bootstrap.exists():
 
 explicit_cap = bool(os.environ.get("INSTALL_CAP"))
 explicit_reset = bool(os.environ.get("INSTALL_RESET"))
-if explicit_cap or explicit_reset:
+explicit_billing_mode = bool(os.environ.get("INSTALL_BILLING_MODE"))
+if explicit_cap or explicit_reset or explicit_billing_mode:
     pushed = {}
     if explicit_cap:
         pushed["cap_bytes"] = None if cap_bytes in {"", "0"} else int(cap_bytes)
@@ -273,6 +289,8 @@ if explicit_cap or explicit_reset:
         pushed["reset_day"] = int(reset_day)
         pushed["reset_time"] = reset_time
         pushed["reset_set"] = True
+    if explicit_billing_mode:
+        pushed["billing_mode"] = billing_mode
     if role == "hub":
         inv_path = state_dir / "inventory.json"
         inv = {}
@@ -292,6 +310,7 @@ if explicit_cap or explicit_reset:
         rec.setdefault("reset_day", int(reset_day))
         rec.setdefault("reset_time", reset_time)
         rec.setdefault("reset_set", True)
+        rec.setdefault("billing_mode", billing_mode)
         nodes[node_name] = rec
         inv["nodes"] = nodes
         inv["kicked"] = inv.get("kicked") if isinstance(inv.get("kicked"), list) else []

@@ -37,6 +37,7 @@ COMMAND_KEYS = [
     "uptime",
     "add",
     "cap",
+    "bill",
     "reset",
     "kick",
     "off",
@@ -75,6 +76,8 @@ ALIASES = {
     "/uptime": "uptime",
     "/add": "add",
     "/cap": "cap",
+    "/bill": "bill",
+    "/billing": "bill",
     "/reset": "reset",
     "/kick": "kick",
     "/remove": "kick",
@@ -88,6 +91,7 @@ ALIASES = {
     "带宽": "bw",
     "延迟": "rtt",
     "流量": "traffic",
+    "计费": "bill",
     "/lang": "lang",
     "/en": "lang_en",
     "/zh": "lang_zh",
@@ -687,6 +691,8 @@ def cmd_add(args: list[str], flags: dict[str, str]) -> Reply:
         reset_day, reset_time = util.parse_reset(str(reset_raw))
     else:
         reset_day, reset_time = 1, "00:00:00"
+    mode_raw = flags.get("bill") or flags.get("mode") or flags.get("billing") or flags.get("billing_mode") or "both"
+    billing_mode = util.parse_billing_mode(str(mode_raw))
     iface = flags.get("iface") or "eth0"
     hub_call(
         "POST",
@@ -698,6 +704,7 @@ def cmd_add(args: list[str], flags: dict[str, str]) -> Reply:
             "reset_day": reset_day,
             "reset_time": reset_time,
             "reset_set": reset_set,
+            "billing_mode": billing_mode,
             "iface": iface,
         },
     )
@@ -708,6 +715,7 @@ def cmd_add(args: list[str], flags: dict[str, str]) -> Reply:
             util.format_cap(cap),
             reset_day,
             reset_time,
+            billing_mode,
         ),
         home_keyboard(),
     )
@@ -717,9 +725,31 @@ def cmd_cap(args: list[str], flags: dict[str, str]) -> Reply:
     if len(args) < 2:
         return Reply(i18n.t("usage.cap"), help_keyboard())
     cap = util.parse_cap(args[1])
-    hub_call("POST", "/v1/nodes", {"action": "cap", "name": args[0], "cap_bytes": cap})
+    mode_raw = args[2] if len(args) >= 3 else (flags.get("bill") or flags.get("mode") or flags.get("billing") or flags.get("billing_mode"))
+    payload: dict[str, Any] = {"action": "cap", "name": args[0], "cap_bytes": cap}
+    mode = util.parse_billing_mode(str(mode_raw)) if mode_raw is not None else None
+    if mode is not None:
+        payload["billing_mode"] = mode
+    hub_call("POST", "/v1/nodes", payload)
     name = util.normalize_node_name(args[0])
+    if mode is not None:
+        return Reply(
+            i18n.t("cap.changed_mode", name=report.h(name), cap=report.h(util.format_cap(cap)), mode=report.h(util.format_billing_mode(mode))),
+            node_keyboard(name),
+        )
     return Reply(i18n.t("cap.changed", name=report.h(name), cap=report.h(util.format_cap(cap))), node_keyboard(name))
+
+
+def cmd_bill(args: list[str], flags: dict[str, str]) -> Reply:
+    if len(args) < 2:
+        return Reply(i18n.t("usage.bill"), help_keyboard())
+    mode = util.parse_billing_mode(args[1])
+    hub_call("POST", "/v1/nodes", {"action": "billing_mode", "name": args[0], "billing_mode": mode})
+    name = util.normalize_node_name(args[0])
+    return Reply(
+        i18n.t("billing.changed", name=report.h(name), mode=report.h(util.format_billing_mode(mode))),
+        node_keyboard(name),
+    )
 
 
 def cmd_reset(args: list[str], flags: dict[str, str]) -> Reply:
@@ -918,6 +948,7 @@ HANDLERS = {
     "uptime": cmd_uptime,
     "add": cmd_add,
     "cap": cmd_cap,
+    "bill": cmd_bill,
     "reset": cmd_reset,
     "kick": cmd_kick,
     "on": cmd_on,

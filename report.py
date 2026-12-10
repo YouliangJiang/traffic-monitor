@@ -289,15 +289,23 @@ def bootstrap_extra(
 
 
 
-def daily_rate(days: list[DayBytes], today: date, period_rx: int, period_tx: int, period_start: date) -> float:
+def daily_rate(
+    days: list[DayBytes],
+    today: date,
+    period_rx: int,
+    period_tx: int,
+    period_start: date,
+    billing_mode: str = "both",
+) -> float:
+    mode = util.parse_billing_mode(billing_mode)
     recent = [item for item in days if item.day <= today]
     recent.sort(key=lambda item: item.day)
     window = recent[-3:]
     if len(window) >= 2:
-        total = sum(item.total for item in window)
+        total = sum(item.tx if mode == "out" else item.total for item in window)
         return total / len(window)
     elapsed = max(1, (today - period_start).days + 1)
-    return (period_rx + period_tx) / elapsed
+    return util.billed_bytes(period_rx, period_tx, mode) / elapsed
 
 
 def collect_snapshot(
@@ -306,8 +314,10 @@ def collect_snapshot(
     bootstrap: dict[str, Any],
     now: Optional[datetime] = None,
     reset_time: str = "00:00:00",
+    billing_mode: str = "both",
 ) -> Snapshot:
     now = now or utcnow()
+    mode = util.parse_billing_mode(billing_mode)
     period_start, period_end = billing_period(now, reset_day, reset_time)
     try:
         import counters
@@ -329,10 +339,11 @@ def collect_snapshot(
     tx += extra_tx
     today = DayBytes(day=now.date(), rx=today_rx, tx=today_tx)
     elapsed_days = max(1, int((min(now, period_end) - period_start).total_seconds() // 86400) + 1)
-    rate_period = (rx + tx) / elapsed_days
-    rate_recent = daily_rate(days, min(now.date(), end_d), rx, tx, start_d)
+    billed = util.billed_bytes(rx, tx, mode)
+    rate_period = billed / elapsed_days
+    rate_recent = daily_rate(days, min(now.date(), end_d), rx, tx, start_d, billing_mode=mode)
     days_left = max(0, int((period_end - now).total_seconds() // 86400))
-    projected = int(rx + tx + rate_recent * days_left)
+    projected = int(billed + rate_recent * days_left)
     return Snapshot(
         iface=iface,
         period_start=period_start,

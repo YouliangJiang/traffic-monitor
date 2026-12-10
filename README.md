@@ -20,12 +20,13 @@ English: [README.en.md](README.en.md)
 
 ## 流量怎么计
 
-- 读内核 `/proc/net/dev` 指定网卡（默认 `eth0`）的收/发字节，入站和出站都记。
+- 读内核 `/proc/net/dev` 指定网卡（默认 `eth0`）的收/发字节，入站和出站原始计数都会记录。
+- 计费口径按节点配置：默认 `both`（入站+出站）；对于仅按出流量计费的云主机（如 GCP），可设为 `out`（仅出站），此时月额度占比、80% 告警、90% 自动断流以及总览用量均仅按出站字节计算，详情页仍同时展示入站、出站与原始合计。
 - 差值按带微秒时间戳的采样区间记入 SQLite；跨周期边界按区间时长分摊，整数分摊保证总字节不丢失。数据库路径为 `/var/lib/traffic-monitor/traffic.sqlite3`。只填重置日时，时刻按 `00:00:00`。监控进程短时间挂了但机器没重启，内核计数还在，下次采样会补上。
-- 账单周期用这台机器的系统时区（`timedatectl`）。重置时刻由 `BILLING_RESET_DAY` + 可选的 `BILLING_RESET_TIME`（时:分:秒，没写的分和秒为 0，只写日期则 `00:00:00`）决定。额度按 **十进制**（`2T` = 2×10¹² 字节），与多数云厂商「套餐含入+出」的口径一致。
+- 账单周期用这台机器的系统时区（`timedatectl`）。重置时刻由 `BILLING_RESET_DAY` + 可选的 `BILLING_RESET_TIME`（时:分:秒，没写的分和秒为 0，只写日期则 `00:00:00`）决定。额度按 **十进制**（`2T` = 2×10¹² 字节），与多数云厂商口径一致。
 - 第一次安装时会留下开机快照 `bootstrap.json`，用来补上「装监控之前、自本次开机以来」的计数。
 
-这是预警账，不是云账单对账单。重启前最后一次采样到关机之间会丢掉一小段；hypervisor 计费和本机网卡也会有正常偏差。超额计费若只算出站，请另外看出站数字。
+这是预警账，不是云账单对账单。重启前最后一次采样到关机之间会丢掉一小段；hypervisor 计费和本机网卡也会有正常偏差。
 
 
 ## 套餐将尽时自动断流
@@ -106,8 +107,9 @@ cp deploy.local.example deploy.local
 | 「网速」或 `/net 名字` | 读网卡当前吞吐约 3 秒，**不打流** |
 | 「测速」或 `/bw 名字 [秒]` | 对 Cloudflare 下载/上传，测公网带宽 |
 | 「延迟」或 `/rtt 名字` | 这台机器 ping 欧洲、美国、中国、东南亚的固定地址 |
-| `/add 名字 cap=2T reset=27` | 纳入覆盖；`reset=27T08:00:00` 可到秒 |
-| `/cap 名字 500G` | 改额度；有额度+重置则 90% 断流 |
+| `/add 名字 cap=2T reset=27` | 纳入覆盖；`reset=27T08:00:00` 可到秒，仅出站计费加 `bill=out` |
+| `/cap 名字 500G` | 改额度（可附 `out`/`both`）；有额度+重置则 90% 断流 |
+| `/bill 名字 out\|both` | 切换计费口径：`out`（仅出站）或 `both`（入+出） |
 | `/reset 名字 27` | 改本机时区的重置时刻 |
 | `/off` `/on` | 停用 / 重新启用（仍留在名单里） |
 | `/kick 名字` | 踢出，需再 `/add` 才会回来 |
@@ -204,6 +206,7 @@ sudo cat /var/lib/traffic-monitor/maintenance-status.json
 | `HOST_LABEL` | Telegram 里显示的名字；空则用 `NODE_NAME`，再退回主机名 |
 | `BILLING_RESET_DAY` | 本机时区的月重置日（1–31） |
 | `BILLING_RESET_TIME` | 当天本机时:分:秒，缺省为 0 |
+| `BILLING_MODE` | 计费口径：`both`（入+出，默认）或 `out`（仅出站） |
 | `MONTHLY_CAP_BYTES` | 额度字节数；`0` 表示不限额，也不会断流 |
 | `SECURITY_PROVIDER` | 配置本机安全事件来源；留空关闭本机事件读取 |
 | `SECURITY_EVENT_LOG` / `SECURITY_STATUS_FILE` | 本机 JSONL 和原子状态快照路径 |
