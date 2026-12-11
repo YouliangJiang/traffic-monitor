@@ -17,6 +17,7 @@ from typing import Any, Optional
 NODE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 MAX_SVC = 4
 MAX_SVC_PORTS = 8
+MAX_DISKS = 16
 CAP_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kmgt]i?b?)?$", re.I)
 BILLING_MODES = ("both", "out")
 _BILLING_MODE_ALIASES = {

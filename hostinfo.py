@@ -10,7 +10,7 @@ import ssl
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -40,6 +40,7 @@ class HostInfo:
     net_tx_bps: float
     net_window_sec: float
     uptime_sec: float
+    disks: list[dict[str, Any]] = field(default_factory=list)
 
 
 def fmt_duration(seconds: float) -> str:
@@ -278,12 +279,124 @@ def _read_uptime() -> float:
     return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
 
 
+_DISK_FS_TYPES = frozenset({
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs",
+    "zfs", "bcachefs", "nilfs2", "ufs", "ntfs", "ntfs3", "exfat",
+    "vfat", "msdos", "fat", "fuseblk",
+})
+_EXCLUDED_DEV_PREFIXES = ("/dev/loop", "/dev/sr", "/dev/cdrom", "/dev/ram", "/dev/zram", "/dev/fd")
+_EXCLUDED_MOUNT_EXACT = frozenset({
+    "/boot", "/efi", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/snap",
+})
+_EXCLUDED_MOUNT_PREFIXES = (
+    "/boot/", "/efi/", "/proc/", "/sys/", "/dev/", "/run/", "/tmp/",
+    "/var/tmp/", "/snap/", "/var/lib/docker/", "/var/lib/containers/",
+    "/var/lib/containerd/", "/var/lib/kubelet/",
+)
+_MAX_DISKS = 16
+
+
+def _unescape_mount(text: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), text)
+
+
 def _disk(path: str = "/") -> tuple[int, int, int]:
     st = os.statvfs(path)
     total = st.f_frsize * st.f_blocks
     avail = st.f_frsize * st.f_bavail
-    used = total - (st.f_frsize * st.f_bfree)
+    used = max(0, total - (st.f_frsize * st.f_bfree))
     return total, used, avail
+
+
+def _canonical_dev_source(source: str) -> str:
+    try:
+        if os.path.exists(source):
+            return os.path.realpath(source)
+    except OSError:
+        pass
+    return source
+
+
+def _parse_mountinfo(text: str) -> list[tuple[tuple[int, int, int, int, str], str, str, str]]:
+    candidates: list[tuple[tuple[int, int, int, int, str], str, str, str]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split(" ")
+        try:
+            sep = fields.index("-")
+        except ValueError:
+            continue
+        if sep < 6 or len(fields) < sep + 3:
+            continue
+        dev = fields[2]
+        fs_root = _unescape_mount(fields[3])
+        mount = _unescape_mount(fields[4])
+        fs_type = fields[sep + 1]
+        source = _unescape_mount(fields[sep + 2])
+        if fs_type not in _DISK_FS_TYPES:
+            continue
+        if not mount.startswith("/") or len(mount) > 128 or any(ord(ch) < 32 for ch in mount):
+            continue
+        if mount in _EXCLUDED_MOUNT_EXACT or any(mount.startswith(prefix) for prefix in _EXCLUDED_MOUNT_PREFIXES):
+            continue
+        if fs_type == "zfs":
+            pool = source.split("/", 1)[0]
+            if not pool:
+                continue
+            dev_key = ""
+            src_key = "zfs:" + pool
+        else:
+            if not source.startswith("/dev/"):
+                continue
+            real_src = _canonical_dev_source(source)
+            if any(real_src.startswith(prefix) or source.startswith(prefix) for prefix in _EXCLUDED_DEV_PREFIXES):
+                continue
+            dev_key = dev if (":" in dev and not dev.startswith("0:")) else ""
+            src_key = real_src
+        rank = (
+            0 if mount == "/" else 1,
+            0 if fs_root == "/" else 1,
+            mount.count("/"),
+            len(mount),
+            mount,
+        )
+        candidates.append((rank, mount, dev_key, src_key))
+    candidates.sort(key=lambda item: item[0])
+    return candidates
+
+
+def collect_disks(mountinfo_path: str = "/proc/self/mountinfo") -> list[dict[str, Any]]:
+    """Collect mounted local block filesystems, deduplicating bind mounts and subvolumes."""
+    try:
+        text = Path(mountinfo_path).read_text(encoding="utf-8")
+    except OSError:
+        total, used, avail = _disk("/")
+        return [{"mount": "/", "total": total, "used": used, "avail": avail}]
+    seen_dev: set[str] = set()
+    seen_src: set[str] = set()
+    disks: list[dict[str, Any]] = []
+    for _rank, mount, dev_key, src_key in _parse_mountinfo(text):
+        if (dev_key and dev_key in seen_dev) or (src_key and src_key in seen_src):
+            continue
+        try:
+            total, used, avail = _disk(mount)
+        except OSError:
+            continue
+        if total <= 0:
+            continue
+        if dev_key:
+            seen_dev.add(dev_key)
+        if src_key:
+            seen_src.add(src_key)
+        disks.append({"mount": mount, "total": total, "used": used, "avail": avail})
+        if len(disks) >= _MAX_DISKS:
+            break
+    if not disks:
+        total, used, avail = _disk("/")
+        return [{"mount": "/", "total": total, "used": used, "avail": avail}]
+    disks.sort(key=lambda item: (0 if item["mount"] == "/" else 1, item["mount"]))
+    return disks
 
 
 def _proc_sample() -> dict[int, tuple[str, int, int]]:
@@ -379,7 +492,10 @@ def collect_host(iface: str = "eth0", interval: float = 0.35) -> HostInfo:
     steal_pct = _pct(cpu2[3] - cpu1[3], cpu_total)
     mem = _read_meminfo()
     load1, load5, load15, nproc = _read_load()
-    disk_total, disk_used, disk_avail = _disk("/")
+    disks = collect_disks()
+    disk_total = sum(int(item["total"]) for item in disks)
+    disk_used = sum(int(item["used"]) for item in disks)
+    disk_avail = sum(int(item["avail"]) for item in disks)
     try:
         hostname = Path("/proc/sys/kernel/hostname").read_text(encoding="utf-8").strip()
     except OSError:
@@ -404,6 +520,7 @@ def collect_host(iface: str = "eth0", interval: float = 0.35) -> HostInfo:
         net_tx_bps=tx_bps,
         net_window_sec=net_window_sec,
         uptime_sec=_read_uptime(),
+        disks=disks,
     )
 
 

@@ -64,6 +64,35 @@ def snapshot(value: Any) -> dict[str, Any]:
             raise ValueError('invalid snapshot timestamp')
     for key in ['mem_total', 'mem_available', 'swap_total', 'swap_free', 'disk_total', 'disk_used', 'disk_avail']:
         integer(value.get(key, 0), key, 0, 2**63-1)
+    if 'disks' in value and value['disks'] is not None:
+        disks = value['disks']
+        if not isinstance(disks, list) or len(disks) > util.MAX_DISKS:
+            raise ValueError('invalid disk snapshot')
+        seen_mounts: set[str] = set()
+        total_sum = used_sum = avail_sum = 0
+        for disk in disks:
+            if not isinstance(disk, dict):
+                raise ValueError('invalid disk entry')
+            mount = disk.get('mount')
+            if type(mount) is not str or not mount.startswith('/') or len(mount) > 128 or any(ord(ch) < 32 for ch in mount):
+                raise ValueError('invalid disk mount')
+            if mount in seen_mounts:
+                raise ValueError('duplicate disk mount')
+            seen_mounts.add(mount)
+            dtotal = integer(disk.get('total'), 'disk.total', 0, 2**63-1)
+            dused = integer(disk.get('used'), 'disk.used', 0, 2**63-1)
+            davail = integer(disk.get('avail'), 'disk.avail', 0, 2**63-1)
+            if dused > dtotal or davail > dtotal:
+                raise ValueError('inconsistent disk entry')
+            total_sum += dtotal
+            used_sum += dused
+            avail_sum += davail
+        if disks and (
+            value.get('disk_total', 0) != total_sum
+            or value.get('disk_used', 0) != used_sum
+            or value.get('disk_avail', 0) != avail_sum
+        ):
+            raise ValueError('inconsistent disk totals')
     for key in ['cpu_pct','steal_pct','load1','net_rx_bps','net_tx_bps','net_window_sec','uptime_sec']:
         number = value.get(key, 0)
         if type(number) not in {int, float} or not math.isfinite(number) or number < 0:

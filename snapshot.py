@@ -68,6 +68,7 @@ def build_snapshot(
         "disk_total": host.disk_total,
         "disk_used": host.disk_used,
         "disk_avail": host.disk_avail,
+        "disks": list(getattr(host, "disks", None) or []),
         "net_rx_bps": host.net_rx_bps,
         "net_tx_bps": host.net_tx_bps,
         "net_window_sec": host.net_window_sec,

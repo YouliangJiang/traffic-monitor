@@ -18,6 +18,8 @@ def _short_bytes(n: int) -> str:
         return f"{n / 1_000_000_000:5.1f}G"
     if n >= 1_000_000:
         return f"{n / 1_000_000:5.0f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:5.0f}K"
     return f"{n:5d}B"
 
 
@@ -44,15 +46,40 @@ def _billing_mode(row: dict[str, Any]) -> str:
         return "both"
 
 
-def _disk_cells(snap: dict[str, Any]) -> tuple[str, str, str, str]:
-    total = int(snap.get("disk_total") or 0)
-    used = int(snap.get("disk_used") or 0)
-    avail = int(snap.get("disk_avail") or 0)
+def _disk_entries(snap: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = snap.get("disks")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        mount = str(item.get("mount") or "")
+        total = int(item.get("total") or 0)
+        if not mount or total <= 0:
+            continue
+        out.append({
+            "mount": mount,
+            "total": total,
+            "used": int(item.get("used") or 0),
+            "avail": int(item.get("avail") or 0),
+        })
+    return out
+
+
+def _disk_cells_values(total: int, used: int, avail: int) -> tuple[str, str, str, str]:
     if total <= 0:
         blank = f"{'--':>7}"
         return blank, blank, blank, f"{'--':>5}"
     pct = max(0.0, min(100.0, 100.0 * used / total))
     return _short_bytes(used), _short_bytes(total), _short_bytes(avail), f"{pct:4.0f}%"
+
+
+def _disk_cells(snap: dict[str, Any]) -> tuple[str, str, str, str]:
+    total = int(snap.get("disk_total") or 0)
+    used = int(snap.get("disk_used") or 0)
+    avail = int(snap.get("disk_avail") or 0)
+    return _disk_cells_values(total, used, avail)
 
 
 def _disk_brief(snap: dict[str, Any]) -> str:
@@ -61,7 +88,15 @@ def _disk_brief(snap: dict[str, Any]) -> str:
     if total <= 0:
         return "DISK --"
     pct = max(0.0, min(100.0, 100.0 * used / total))
-    return f"DISK {report.fmt_bytes(used)}/{report.fmt_bytes(total)} {pct:.0f}%"
+    text = f"DISK {report.fmt_bytes(used)}/{report.fmt_bytes(total)} {pct:.0f}%"
+    disks = _disk_entries(snap)
+    if len(disks) > 1:
+        parts = []
+        for item in disks:
+            mpct = max(0.0, min(100.0, 100.0 * item["used"] / item["total"]))
+            parts.append(f"{report.h(item['mount'])} {mpct:.0f}%")
+        text += "  (" + " · ".join(parts) + ")"
+    return text
 
 
 def fleet_overview(rows: list[dict[str, Any]], title: Optional[str] = None) -> str:
@@ -104,6 +139,16 @@ def fleet_overview(rows: list[dict[str, Any]], title: Optional[str] = None) -> s
         disk_lines.append(
             f"{row['name'][:col]:<{col}} {disk_used:>7} {disk_total:>7} {disk_free:>7} {disk_pct:>5}"
         )
+        disks = _disk_entries(snap)
+        if len(disks) > 1:
+            for item in disks:
+                m_used, m_total, m_free, m_pct = _disk_cells_values(
+                    item["total"], item["used"], item["avail"]
+                )
+                label = ("  " + item["mount"])[:col]
+                disk_lines.append(
+                    f"{label:<{col}} {m_used:>7} {m_total:>7} {m_free:>7} {m_pct:>5}"
+                )
         if row.get("online") and row.get("enabled", True):
             online += 1
     cap_line = i18n.t("fleet.unlimited") if not capped else report.fmt_bytes(capped)
@@ -321,6 +366,33 @@ def metric_block(row: dict[str, Any], kind: str) -> str:
         total = int(snap.get("disk_total") or 0) or 1
         used = int(snap.get("disk_used") or 0)
         pct = 100.0 * used / total
+        disks = _disk_entries(snap)
+        if len(disks) > 1:
+            chunks = [
+                i18n.t("metric.disk_header", name=report.h(name)),
+                i18n.t(
+                    "metric.disk_total",
+                    used=report.fmt_bytes(used),
+                    total=report.fmt_bytes(total),
+                    pct=pct,
+                    bar=report.progress_bar(pct),
+                    avail=report.fmt_bytes(int(snap.get("disk_avail") or 0)),
+                ),
+            ]
+            for item in disks:
+                mpct = 100.0 * item["used"] / item["total"]
+                chunks.append(
+                    i18n.t(
+                        "metric.disk_mount",
+                        mount=report.h(item["mount"]),
+                        used=report.fmt_bytes(item["used"]),
+                        total=report.fmt_bytes(item["total"]),
+                        pct=mpct,
+                        bar=report.progress_bar(mpct),
+                        avail=report.fmt_bytes(item["avail"]),
+                    )
+                )
+            return "\n\n".join(chunks)
         return i18n.t(
             "metric.disk",
             name=report.h(name),
