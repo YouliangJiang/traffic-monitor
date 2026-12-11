@@ -216,7 +216,8 @@ def main():
                 cert=ssh(hub_host,'sudo -n cat /var/lib/traffic-monitor/hub.crt')
                 ssh(target,'sudo -n tee '+shlex.quote(stage+'/hub.crt')+' >/dev/null',cert)
         units=['traffic-hub.service','traffic-bot.service'] if role=='hub' else ['traffic-agent.service']
-        ssh(target,'sudo -n systemctl stop '+shlex.join(units+['traffic-cut.path','traffic-cut.timer']))
+        stop_units=units+['traffic-cut.path','traffic-cut.timer']
+        ssh(target,'sudo -n bash -ec '+shlex.quote('for u in '+shlex.join(stop_units)+'; do if [ -e "/etc/systemd/system/$u" ]; then systemctl stop "$u"; fi; done'))
         command=['sudo','-n','bash',stage+'/install-host.sh','--role',role,'--name',node,'--iface',iface]
         if role=='agent':command+=['--hub',hub]
         if args.cap:command+=['--cap',args.cap]
