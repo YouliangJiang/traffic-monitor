@@ -122,6 +122,59 @@ class SecurityReportingTests(unittest.TestCase):
         self.assertIn("0/1", text)
         self.assertNotIn("也未见可疑异常", text)
 
+    def test_unconfigured_node_is_distinct_from_interrupted_sensor(self):
+        risk = self.store([]).risk_report(NOW - 86400, NOW)
+        unconfigured = {
+            "name": "edge-out-01",
+            "security": {"provider": "xray_honeypot", "configured": False, "available": False},
+        }
+        mixed = [
+            {
+                "name": "agent-a",
+                "security": {
+                    "configured": True,
+                    "available": True,
+                    "rss_bytes": 12345,
+                    "stats": {"Packets": 123456},
+                },
+            },
+            unconfigured,
+        ]
+        day = datetime.fromtimestamp(NOW, security.SG)
+
+        # Mixed fleet: configured node is online, unconfigured node does not trigger false outage.
+        overview_text = formatting.overview(mixed, risk)
+        self.assertIn("未发现高危探测信号，也未见可疑异常", overview_text)
+        self.assertIn("1/1 台在线", overview_text)
+        self.assertIn("⚪ edge-out-01 · 未启用安全监测", overview_text)
+        self.assertIn("未启用安全监测：edge-out-01", overview_text)
+        self.assertNotIn("监测中断", overview_text)
+        self.assertNotIn("监测不完整", overview_text)
+
+        daily_text = formatting.daily(mixed, risk, day, day)
+        self.assertIn("未发现高危探测信号，也未见可疑异常", daily_text)
+        self.assertIn("⚪ edge-out-01 · 未启用安全监测", daily_text)
+        self.assertNotIn("监测中断", daily_text)
+        self.assertNotIn("监测不完整", daily_text)
+
+        diag_text = formatting.diagnostics(mixed)
+        self.assertIn("edge-out-01 · 未启用安全监测", diag_text)
+        self.assertNotIn("edge-out-01 · 未就绪或离线", diag_text)
+
+        # Single unconfigured node never claims clear or interrupted.
+        single_overview = formatting.overview([unconfigured], risk)
+        self.assertIn("⚪ <b>未启用安全监测</b>", single_overview)
+        self.assertNotIn("也未见可疑异常", single_overview)
+        self.assertNotIn("监测中断", single_overview)
+
+        # A truly offline configured sensor still reports interruption alongside an unconfigured node.
+        mixed[0]["security"]["available"] = False
+        broken_text = formatting.overview(mixed, risk)
+        self.assertIn("监测不完整", broken_text)
+        self.assertIn("0/1 台在线", broken_text)
+        self.assertIn("agent-a 监测中断", broken_text)
+        self.assertIn("⚪ edge-out-01 · 未启用安全监测", broken_text)
+
     def test_high_priority_and_node_filter_apply_to_the_entire_window(self):
         values = [
             signal(1, age=8000),

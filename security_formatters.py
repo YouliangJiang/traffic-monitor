@@ -291,10 +291,20 @@ def totals(rows, counts):
     return by_node, overall
 
 
-def verdict(overall, complete=True, host=False):
+def _configured(row):
+    return (row.get("security") or {}).get("configured") is not False
+
+
+def _available(row):
+    return bool((row.get("security") or {}).get("available"))
+
+
+def verdict(overall, complete=True, host=False, monitored=True):
     high, medium = overall["high"], overall["medium"]
     if high:
         return "🔴 <b>" + i18n.t("security.host.verdict.high" if host else "security.verdict.high", count=high) + "</b>"
+    if not monitored:
+        return "⚪ <b>" + i18n.t("security.verdict.unconfigured") + "</b>"
     if not complete:
         return "⚪ <b>" + i18n.t("security.verdict.incomplete") + "</b>"
     if medium:
@@ -308,12 +318,14 @@ def node_lines(rows, by_node):
         key=lambda row: (
             -by_node[row["name"]]["high"],
             -by_node[row["name"]]["medium"],
+            0 if _configured(row) else 1,
             row["name"],
         ),
     )
     lines = []
     for row in ordered:
         values = by_node[row["name"]]
+        configured = _configured(row)
         if values["high"]:
             text = i18n.t(
                 "security.node.high", high=values["high"], medium=values["medium"]
@@ -322,10 +334,16 @@ def node_lines(rows, by_node):
         elif values["medium"]:
             text = i18n.t("security.node.medium", count=values["medium"])
             glyph = "🟠"
+        elif not configured:
+            text = i18n.t("security.node.unconfigured")
+            glyph = "⚪"
         else:
             text = i18n.t("security.node.clear")
             glyph = "🟢"
-        if not (row.get("security") or {}).get("available"):
+        if not configured:
+            if values["high"] or values["medium"]:
+                text += " · " + i18n.t("security.node.unconfigured")
+        elif not _available(row):
             text += " · " + i18n.t("security.node.offline")
             if not values["high"] and not values["medium"]:
                 glyph = "⚪"
@@ -355,21 +373,34 @@ def focus_lines(events, compact=False):
 
 
 def coverage(rows):
-    online = sum(bool((row.get("security") or {}).get("available")) for row in rows)
-    text = i18n.t("security.coverage", online=online, total=len(rows))
-    missing = [
-        row["name"] for row in rows if not (row.get("security") or {}).get("available")
-    ]
-    if missing:
-        text += "\n" + i18n.t(
-            "security.coverage_gap", nodes=", ".join(report.h(name) for name in missing)
+    monitored = [row for row in rows if _configured(row)]
+    unconfigured = [row["name"] for row in rows if not _configured(row)]
+    lines = []
+    if monitored:
+        online = sum(_available(row) for row in monitored)
+        lines.append(i18n.t("security.coverage", online=online, total=len(monitored)))
+        missing = [row["name"] for row in monitored if not _available(row)]
+        if missing:
+            lines.append(
+                i18n.t(
+                    "security.coverage_gap",
+                    nodes=", ".join(report.h(name) for name in missing),
+                )
+            )
+    if unconfigured:
+        lines.append(
+            i18n.t(
+                "security.coverage_unconfigured",
+                nodes=", ".join(report.h(name) for name in unconfigured),
+            )
         )
-    return text
+    return "\n".join(lines)
 
 
 def overview(rows, risk):
     by_node, overall = totals(rows, risk["counts"])
-    complete = all((row.get("security") or {}).get("available") for row in rows)
+    monitored = [row for row in rows if _configured(row)]
+    complete = all(_available(row) for row in monitored)
     hours = round((risk["end"] - risk["start"]) / 3600)
     window = (
         i18n.t("security.window." + str(hours))
@@ -378,7 +409,12 @@ def overview(rows, risk):
     )
     lines = [
         "<b>" + i18n.t("security.title", window=window) + "</b>",
-        verdict(overall, complete, any(event.get("event") in HOST_KINDS for event in risk["events"])),
+        verdict(
+            overall,
+            complete,
+            any(event.get("event") in HOST_KINDS for event in risk["events"]),
+            monitored=bool(monitored),
+        ),
     ]
     lines.append(
         i18n.t("security.window", start=moment(risk["start"]), end=moment(risk["end"]))
@@ -410,13 +446,17 @@ def overview(rows, risk):
 
 def daily(rows, risk, start, end):
     by_node, overall = totals(rows, risk["counts"])
+    monitored = [row for row in rows if _configured(row)]
     lines = [
         "<b>" + i18n.t("security.daily") + "</b>",
         start.astimezone(SG).strftime("%Y-%m-%d")
         + " · "
         + i18n.t("security.daily_window"),
         verdict(
-            overall, all((row.get("security") or {}).get("available") for row in rows), any(event.get("event") in HOST_KINDS for event in risk["events"])
+            overall,
+            all(_available(row) for row in monitored),
+            any(event.get("event") in HOST_KINDS for event in risk["events"]),
+            monitored=bool(monitored),
         ),
     ]
     lines.extend(node_lines(rows, by_node))
@@ -434,6 +474,9 @@ def daily(rows, risk, start, end):
 def diagnostics(rows):
     lines = ["<b>" + i18n.t("security.diagnostics") + "</b>"]
     for row in rows:
+        if not _configured(row):
+            lines.append(i18n.t("security.sensor_unconfigured", node=report.h(row["name"])))
+            continue
         status = row.get("security") or {}
         stats = status.get("stats") or {}
         mode = i18n.t(
