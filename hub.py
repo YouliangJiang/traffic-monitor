@@ -30,6 +30,9 @@ import security_formatters
 
 STALE_AFTER = 90
 MAX_JOB_WAIT = 50
+SPIKE_COOLDOWN_10M = 900
+SPIKE_COOLDOWN_60M = 3600
+HISTORY_KEEP_SEC = 4200
 MAX_BODY = 262144
 JOB_KEEP_SEC = 300
 MAX_JOBS = 64
@@ -81,6 +84,8 @@ class Hub:
             rec.setdefault("reset_time", "00:00:00")
             rec.setdefault("reset_set", True)
             rec.setdefault("billing_mode", "both")
+            rec.setdefault("spike_10m_bytes", None)
+            rec.setdefault("spike_60m_bytes", None)
             protocol.Billing.parse(rec)
         self._ensure_local()
         self.jobs_path = util.state_dir() / "jobs.json"
@@ -208,6 +213,21 @@ class Hub:
         self._save()
 
     @synchronized
+    def set_spike(
+        self,
+        name: str,
+        limit_10m: Optional[int],
+        limit_60m: Optional[int],
+    ) -> tuple[Optional[int], Optional[int]]:
+        rec = self._require(name)
+        v10 = protocol.spike_limit(limit_10m, "spike_10m_bytes")
+        v60 = protocol.spike_limit(limit_60m, "spike_60m_bytes")
+        rec["spike_10m_bytes"] = v10
+        rec["spike_60m_bytes"] = v60
+        self._save()
+        return v10, v60
+
+    @synchronized
     def set_billing_mode(self, name: str, mode: str) -> str:
         rec = self._require(name)
         rec["billing_mode"] = protocol.billing_mode(mode)
@@ -265,10 +285,52 @@ class Hub:
 
     def put_snapshot(self, name: str, snap: dict[str, Any]) -> None:
         with self.lock:
+            now = time.time()
             rt = self.runtime.setdefault(name, {})
             rt["snapshot"] = snap
-            rt["last_seen"] = time.time()
+            rt["last_seen"] = now
             rt.setdefault("pending", [])
+            hist = rt.setdefault("history", [])
+            captured = report.parse_iso_datetime(snap.get("ts"))
+            ts_val = captured.timestamp() if captured else now
+            hist.append((
+                ts_val,
+                int(snap.get("period_rx") or 0),
+                int(snap.get("period_tx") or 0),
+                str(snap.get("period_start") or ""),
+            ))
+            cutoff = ts_val - HISTORY_KEEP_SEC
+            if len(hist) > 300 or (hist and hist[0][0] < cutoff):
+                rt["history"] = [item for item in hist if item[0] >= cutoff][-300:]
+
+    def _window_bytes_locked(
+        self,
+        name: str,
+        snap: dict[str, Any],
+        window_key: str,
+        window_sec: int,
+    ) -> Optional[tuple[int, int]]:
+        rx_k, tx_k = f"win_{window_key}_rx", f"win_{window_key}_tx"
+        if snap.get(rx_k) is not None and snap.get(tx_k) is not None:
+            return int(snap[rx_k]), int(snap[tx_k])
+        hist = (self.runtime.get(name) or {}).get("history") or []
+        if len(hist) < 2:
+            return None
+        cur_ts, cur_rx, cur_tx, cur_period = hist[-1]
+        target = cur_ts - window_sec
+        base = None
+        for entry in hist:
+            if entry[3] != cur_period:
+                continue
+            if entry[0] <= target:
+                base = entry
+            else:
+                if base is None:
+                    base = entry
+                break
+        if base is None or cur_ts - base[0] < 30:
+            return None
+        return max(0, cur_rx - base[1]), max(0, cur_tx - base[2])
 
     def submit_job(self, name: str, job_type: str, params: dict[str, Any]) -> str:
         name = util.normalize_node_name(name)
@@ -445,11 +507,46 @@ class Hub:
             return
         path = util.state_dir() / "alerts.json"
         state = util.load_json(path, strict=True) if path.exists() else {}
+        now_ts = time.time()
         for row in self.view(include_disabled=False):
-            if row.get("pct") is None or not row.get("online"):
+            if not row.get("online"):
                 continue
-            name, period, pct = row["name"], (row.get("snapshot") or {}).get("period_start"), row["pct"]
+            name = row["name"]
+            snap = row.get("snapshot") or {}
+            period = snap.get("period_start")
             rec = state.setdefault(name, {"fired": [], "period": period})
+            # Short-window spike alerts (alert-only; never triggers cutoff)
+            spike_fired = rec.setdefault("spike_fired", {})
+            mode = row.get("billing_mode") or "both"
+            mode_label = i18n.t("spike.mode_out" if mode == "out" else "spike.mode_both")
+            spike_checks = [
+                ("10m", row.get("win_10m_used"), row.get("spike_10m_bytes"), SPIKE_COOLDOWN_10M, i18n.t("spike.win_10m")),
+                ("60m", row.get("win_60m_used"), row.get("spike_60m_bytes"), SPIKE_COOLDOWN_60M, i18n.t("spike.win_60m")),
+            ]
+            for win_key, win_used, win_limit, cooldown, win_label in spike_checks:
+                if not win_limit or win_used is None or win_used < win_limit:
+                    continue
+                last_sent = float(spike_fired.get(win_key) or 0.0)
+                if now_ts - last_sent < cooldown:
+                    continue
+                try:
+                    detail = formatters.node_detail(row)
+                    msg = i18n.t(
+                        "hub.spike_alert",
+                        name=report.h(name),
+                        window=report.h(win_label),
+                        used=report.h(report.fmt_bytes(int(win_used))),
+                        limit=report.h(report.fmt_bytes(int(win_limit))),
+                        mode=report.h(mode_label),
+                        detail=detail,
+                    )
+                    report.send_telegram(token, chat_id, msg)
+                    spike_fired[win_key] = now_ts
+                except Exception:
+                    traceback.print_exc()
+            if row.get("pct") is None:
+                continue
+            pct = row["pct"]
             if rec.get("period") != period:
                 rec.update(fired=[], period=period)
             fired = set(rec.get("fired") or [])
@@ -591,12 +688,20 @@ class Hub:
             else:
                 used = int(snap.get("period_total") or 0)
             specs = util.normalize_svc_list(rec.get("svc"))
+            w10 = self._window_bytes_locked(name, snap, "10m", 600) if online else None
+            w60 = self._window_bytes_locked(name, snap, "60m", 3600) if online else None
+            win_10m_used = util.billed_bytes(w10[0], w10[1], billing_mode) if w10 is not None else None
+            win_60m_used = util.billed_bytes(w60[0], w60[1], billing_mode) if w60 is not None else None
             rows.append(
                 {
                     "name": name,
                     "enabled": bool(rec.get("enabled", True)),
                     "kind": rec.get("kind") or "agent",
                     "cap_bytes": cap,
+                    "spike_10m_bytes": rec.get("spike_10m_bytes"),
+                    "spike_60m_bytes": rec.get("spike_60m_bytes"),
+                    "win_10m_used": win_10m_used,
+                    "win_60m_used": win_60m_used,
                     "reset_day": rec.get("reset_day") or 1,
                     "reset_time": rec.get("reset_time") or "00:00:00",
                     "reset_set": bool(rec.get("reset_set", True)),
@@ -911,6 +1016,14 @@ class HubHandler(BaseHTTPRequestHandler):
                 if action == "billing_mode":
                     mode = HUB.set_billing_mode(name, body.get("billing_mode"))
                     self._send(200, {"ok": True, "billing_mode": mode})
+                    return
+                if action == "spike":
+                    v10, v60 = HUB.set_spike(
+                        name,
+                        body.get("spike_10m_bytes"),
+                        body.get("spike_60m_bytes"),
+                    )
+                    self._send(200, {"ok": True, "spike_10m_bytes": v10, "spike_60m_bytes": v60})
                     return
                 if action == "reset":
                     HUB.set_reset(

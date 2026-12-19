@@ -109,6 +109,7 @@ cp deploy.local.example deploy.local
 | 「延迟」或 `/rtt 名字` | 这台机器 ping 欧洲、美国、中国、东南亚的固定地址 |
 | `/add 名字 cap=2T reset=27` | 纳入覆盖；`reset=27T08:00:00` 可到秒，仅出站计费加 `bill=out` |
 | `/cap 名字 500G` | 改额度（可附 `out`/`both`）；有额度+重置则 90% 断流 |
+| `/spike [名字 10G 30G\|off]` | 短窗口（10 分钟 / 1 小时）流量突增告警（仅告警，不触发断流） |
 | `/bill 名字 out\|both` | 切换计费口径：`out`（仅出站）或 `both`（入+出） |
 | `/reset 名字 27` | 改本机时区的重置时刻 |
 | `/off` `/on` | 停用 / 重新启用（仍留在名单里） |

@@ -301,6 +301,16 @@ def node_detail(row: dict[str, Any]) -> str:
         net_extra = "  " + str(int(round(float(snap.get("net_window_sec") or 0)))) + "s"
     extra_svc = svc_line(row)
     extra_svc = ("\n" + extra_svc) if extra_svc else ""
+    s10, s60 = row.get("spike_10m_bytes"), row.get("spike_60m_bytes")
+    w10, w60 = row.get("win_10m_used"), row.get("win_60m_used")
+    spike_parts = []
+    if s10 or w10 is not None:
+        u10 = report.fmt_bytes(int(w10 or 0)) if w10 is not None else "--"
+        spike_parts.append(f"10m {u10}/{util.format_cap(s10)}" if s10 else f"10m {u10}")
+    if s60 or w60 is not None:
+        u60 = report.fmt_bytes(int(w60 or 0)) if w60 is not None else "--"
+        spike_parts.append(f"1h {u60}/{util.format_cap(s60)}" if s60 else f"1h {u60}")
+    extra_spike = ("\n" + "WIN " + "  ".join(spike_parts)) if (s10 or s60) else ""
     return (
         i18n.t("node.header", name=report.h(row["name"]), status=_status(row)) + "\n"
         + i18n.t(
@@ -326,7 +336,9 @@ def node_detail(row: dict[str, Any]) -> str:
         + f"{_disk_brief(snap)}\n"
         + f"NET ↓{hostinfo.fmt_bps(float(snap.get('net_rx_bps') or 0))}  "
         + f"↑{hostinfo.fmt_bps(float(snap.get('net_tx_bps') or 0))}"
-        + f"{net_extra}\n"
+        + f"{net_extra}"
+        + extra_spike
+        + "\n"
         + f"up {hostinfo.fmt_duration(float(snap.get('uptime_sec') or 0))}"
         + extra_svc
     )

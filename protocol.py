@@ -16,6 +16,10 @@ def cap(value: Any) -> Optional[int]:
     return None if value is None else integer(value, 'cap_bytes', 1, 10**18)
 
 
+def spike_limit(value: Any, name: str = 'spike_bytes') -> Optional[int]:
+    return None if value is None else integer(value, name, 1, 10**18)
+
+
 def billing_mode(value: Any) -> str:
     if value is None:
         return 'both'
@@ -51,6 +55,9 @@ def snapshot(value: Any) -> dict[str, Any]:
         raise ValueError('snapshot requires valid accounting')
     for key in ['period_rx', 'period_tx', 'period_total', 'today_rx', 'today_tx', 'today_total']:
         integer(value.get(key), key, 0, 10**18)
+    for key in ['win_10m_rx', 'win_10m_tx', 'win_60m_rx', 'win_60m_tx']:
+        if key in value and value[key] is not None:
+            integer(value.get(key), key, 0, 10**18)
     if value['period_total'] != value['period_rx'] + value['period_tx']:
         raise ValueError('inconsistent period_total')
     mode = billing_mode(value.get('billing_mode'))

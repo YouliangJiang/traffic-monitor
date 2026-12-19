@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 from pathlib import Path
 import socket
 import ssl
 import sys
 import time
 
-ENTRY_PORT = 20443
-CARRIER_PORT = 21443
-COVER_NAME = "cover.example"
-CHAIN_SERVICE = "relay-chain"
+ENTRY_PORT = int(os.environ.get("TRAFFIC_CHAIN_ENTRY_PORT", "20443") or "20443")
+CARRIER_PORT = int(os.environ.get("TRAFFIC_CHAIN_CARRIER_PORT", "21443") or "21443")
+COVER_NAME = os.environ.get("TRAFFIC_CHAIN_COVER_NAME", "cover.example") or "cover.example"
+CHAIN_SERVICE = os.environ.get("TRAFFIC_CHAIN_SERVICE", "relay-chain") or "relay-chain"
 
 
 def _carrier_counts(rows, counts):
@@ -47,7 +48,7 @@ def carrier_counts():
 
 
 def cover_tls_ms():
-    """Validate the fixed REALITY target through the local entry port using ordinary TLS."""
+    """Validate the configured TLS cover target through the local entry port."""
     start = time.monotonic()
     try:
         context = ssl.create_default_context()

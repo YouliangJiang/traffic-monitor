@@ -108,6 +108,7 @@ Send the bot a message first, then set `TELEGRAM_CHAT_ID`. After that, prefer th
 | Latency or `/rtt name` | Ping fixed addresses in Europe, the US, China, and Southeast Asia |
 | `/add name cap=2T reset=27` | Add to coverage; `reset=27T08:00:00` for seconds; add `bill=out` for egress-only |
 | `/cap name 500G` | Change cap (optional `out`/`both`); cap+reset arms 90% cutoff |
+| `/spike [name 10G 30G\|off]` | Short-window (10m / 1h) traffic spike alerts (alert-only, no cutoff) |
 | `/bill name out\|both` | Change billing mode: `out` (outbound only) or `both` (in+out) |
 | `/reset name 27` | Change the reset instant in the host timezone |
 | `/off` `/on` | Disable / enable (still listed) |

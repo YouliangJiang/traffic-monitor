@@ -37,6 +37,7 @@ COMMAND_KEYS = [
     "uptime",
     "add",
     "cap",
+    "spike",
     "bill",
     "reset",
     "kick",
@@ -76,6 +77,9 @@ ALIASES = {
     "/uptime": "uptime",
     "/add": "add",
     "/cap": "cap",
+    "/spike": "spike",
+    "/burst": "spike",
+    "突增": "spike",
     "/bill": "bill",
     "/billing": "bill",
     "/reset": "reset",
@@ -740,6 +744,58 @@ def cmd_cap(args: list[str], flags: dict[str, str]) -> Reply:
     return Reply(i18n.t("cap.changed", name=report.h(name), cap=report.h(util.format_cap(cap))), node_keyboard(name))
 
 
+def _parse_spike_arg(raw: str) -> Optional[int]:
+    val = (raw or "").strip().lower()
+    if val in {"off", "none", "disable", "disabled", "0", "0g", "0m", "-"}:
+        return None
+    return util.parse_cap(raw)
+
+
+def cmd_spike(args: list[str], flags: dict[str, str]) -> Reply:
+    if not args:
+        rows = nodes(True)
+        lines = [i18n.t("spike.list_title")]
+        for r in rows:
+            s10, s60 = r.get("spike_10m_bytes"), r.get("spike_60m_bytes")
+            if not s10 and not s60:
+                lines.append(f"• <code>{report.h(r['name'])}</code>: {i18n.t('spike.off')}")
+            else:
+                p10 = util.format_cap(s10) if s10 else i18n.t("spike.off")
+                p60 = util.format_cap(s60) if s60 else i18n.t("spike.off")
+                u10 = report.fmt_bytes(int(r.get("win_10m_used") or 0)) if r.get("win_10m_used") is not None else "--"
+                u60 = report.fmt_bytes(int(r.get("win_60m_used") or 0)) if r.get("win_60m_used") is not None else "--"
+                lines.append(
+                    f"• <code>{report.h(r['name'])}</code>: 10m {u10}/{report.h(p10)} · 1h {u60}/{report.h(p60)}"
+                )
+        lines.append("")
+        lines.append(i18n.t("usage.spike"))
+        return Reply("\n".join(lines), help_keyboard())
+    if len(args) < 2:
+        return Reply(i18n.t("usage.spike"), help_keyboard())
+    name = util.normalize_node_name(args[0])
+    if len(args) == 2 and args[1].strip().lower() in {"off", "none", "disable", "disabled", "0"}:
+        l10, l60 = None, None
+    elif len(args) >= 3:
+        l10 = _parse_spike_arg(args[1])
+        l60 = _parse_spike_arg(args[2])
+    else:
+        return Reply(i18n.t("usage.spike"), help_keyboard())
+    hub_call("POST", "/v1/nodes", {
+        "action": "spike",
+        "name": name,
+        "spike_10m_bytes": l10,
+        "spike_60m_bytes": l60,
+    })
+    if l10 is None and l60 is None:
+        return Reply(i18n.t("spike.disabled", name=report.h(name)), node_keyboard(name))
+    p10 = util.format_cap(l10) if l10 else i18n.t("spike.off")
+    p60 = util.format_cap(l60) if l60 else i18n.t("spike.off")
+    return Reply(
+        i18n.t("spike.changed", name=report.h(name), m10=report.h(p10), m60=report.h(p60)),
+        node_keyboard(name),
+    )
+
+
 def cmd_bill(args: list[str], flags: dict[str, str]) -> Reply:
     if len(args) < 2:
         return Reply(i18n.t("usage.bill"), help_keyboard())
@@ -948,6 +1004,7 @@ HANDLERS = {
     "uptime": cmd_uptime,
     "add": cmd_add,
     "cap": cmd_cap,
+    "spike": cmd_spike,
     "bill": cmd_bill,
     "reset": cmd_reset,
     "kick": cmd_kick,

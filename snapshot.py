@@ -2,8 +2,10 @@
 """Build a compact JSON snapshot for hub heartbeats."""
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, Optional
 
+import counters
 import cut
 import hostinfo
 import report
@@ -33,6 +35,14 @@ def build_snapshot(
     host = hostinfo.collect_host(iface)
     period_total = snap.period_rx + snap.period_tx
     billed = util.billed_bytes(snap.period_rx, snap.period_tx, mode)
+    win_10m_rx, win_10m_tx = (0, 0)
+    win_60m_rx, win_60m_tx = (0, 0)
+    if snap.ledger_ok:
+        try:
+            win_10m_rx, win_10m_tx = counters.sum_between(snap.now - timedelta(minutes=10), snap.now)
+            win_60m_rx, win_60m_tx = counters.sum_between(snap.now - timedelta(minutes=60), snap.now)
+        except Exception:
+            win_10m_rx = win_10m_tx = win_60m_rx = win_60m_tx = 0
     cut_state = cut.sync_desired(
         billed,
         cap,
@@ -55,6 +65,10 @@ def build_snapshot(
         "today_rx": snap.today.rx,
         "today_tx": snap.today.tx,
         "today_total": snap.today.total,
+        "win_10m_rx": int(win_10m_rx),
+        "win_10m_tx": int(win_10m_tx),
+        "win_60m_rx": int(win_60m_rx),
+        "win_60m_tx": int(win_60m_tx),
         "ledger_ok": snap.ledger_ok,
         "bootstrap_applied": snap.bootstrap_applied,
         "cpu_pct": host.cpu_pct,
